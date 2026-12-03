@@ -1,22 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
-import type { Attachment, Thread } from "../shared/schema.ts"
+import type { Attachment, IssueRef, Project, Thread } from "../shared/schema.ts"
 import { api } from "./api.ts"
 import { Approvals } from "./Approvals.tsx"
 import { Composer } from "./Composer.tsx"
+import { FolderDialog } from "./FolderDialog.tsx"
 import { formatTokens, sumUsage } from "./format.ts"
 import { Messages } from "./Messages.tsx"
 import { ModelPicker } from "./ModelPicker.tsx"
 import { ModeSelect } from "./ModeSelect.tsx"
 import { SettingsDialog } from "./SettingsDialog.tsx"
-import { Sidebar } from "./Sidebar.tsx"
+import { folderName, Sidebar } from "./Sidebar.tsx"
 import { isRunning, useServerState } from "./state.ts"
+import { mentioned } from "./triggers.ts"
 
 type ByThread<A> = Readonly<Record<string, A | undefined>>
 
 interface Outgoing {
   readonly text: string
   readonly attachments: ReadonlyArray<Attachment>
+  readonly issues: ReadonlyArray<IssueRef>
 }
 
 export function App() {
@@ -26,6 +29,9 @@ export function App() {
   const [files, setFiles] = useState<ByThread<ReadonlyArray<Attachment>>>({})
   const [uploading, setUploading] = useState<ByThread<number>>({})
   const [queued, setQueued] = useState<ByThread<Outgoing>>({})
+  /** Issues picked with "#" for each draft. */
+  const [picked, setPicked] = useState<ByThread<ReadonlyArray<IssueRef>>>({})
+  const [folderOpen, setFolderOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [error, setError] = useState<string>()
   const input = useRef<HTMLTextAreaElement>(null)
@@ -46,14 +52,14 @@ export function App() {
     history.replaceState(null, "", id ? `#${id}` : location.pathname)
   }
 
-  const newThread = () => {
+  const newThread = (project: Project) => {
     if (!settings) return
     const usable = providers.find((p) => p.id === settings.defaultProvider && p.available)
     const fallback = providers.find((p) => p.available)
     const provider = usable ?? fallback
     const model = usable ? settings.defaultModel : provider?.models[0]?.id
     if (!provider || !model) return
-    api.createThread(provider.id, model).then((created) => {
+    api.createThread(project.id, provider.id, model).then((created) => {
       select(created.id)
       setTimeout(() => input.current?.focus(), 50)
     }, report)
@@ -63,6 +69,7 @@ export function App() {
   const restore = useCallback((id: string, message: Outgoing) => {
     setDrafts((d) => ({ ...d, [id]: [message.text, d[id]].filter(Boolean).join("\n") }))
     setFiles((f) => ({ ...f, [id]: [...message.attachments, ...(f[id] ?? [])] }))
+    setPicked((p) => ({ ...p, [id]: [...message.issues, ...(p[id] ?? [])] }))
   }, [])
 
   const unqueue = useCallback(
@@ -78,7 +85,7 @@ export function App() {
   const deliver = useCallback(
     (id: string, message: Outgoing) => {
       setError(undefined)
-      api.send(id, message.text, message.attachments.map((a) => a.id)).catch((cause: unknown) => {
+      api.send(id, message.text, message.attachments.map((a) => a.id), message.issues).catch((cause: unknown) => {
         // Never lose what the user typed.
         restore(id, message)
         report(cause)
@@ -87,10 +94,10 @@ export function App() {
     [report, restore]
   )
 
-  const addFiles = (id: string, picked: ReadonlyArray<File>) => {
+  const addFiles = (id: string, chosen: ReadonlyArray<File>) => {
     const free = MAX_ATTACHMENTS - (files[id]?.length ?? 0) - (uploading[id] ?? 0)
-    if (picked.length > free) report(new Error(`K jedné zprávě jde přidat nejvýš ${MAX_ATTACHMENTS} souborů`))
-    for (const file of picked.slice(0, Math.max(0, free))) {
+    if (chosen.length > free) report(new Error(`K jedné zprávě jde přidat nejvýš ${MAX_ATTACHMENTS} souborů`))
+    for (const file of chosen.slice(0, Math.max(0, free))) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
         report(new Error(`${file.name} je větší než 20 MB`))
         continue
@@ -114,10 +121,16 @@ export function App() {
 
   const send = () => {
     if (!thread) return
-    const message: Outgoing = { text: (drafts[thread.id] ?? "").trim(), attachments: files[thread.id] ?? [] }
+    const text = (drafts[thread.id] ?? "").trim()
+    const message: Outgoing = {
+      text,
+      attachments: files[thread.id] ?? [],
+      issues: mentioned(text, picked[thread.id] ?? [])
+    }
     if (!message.text && message.attachments.length === 0) return
     setDrafts((d) => ({ ...d, [thread.id]: "" }))
     setFiles((f) => ({ ...f, [thread.id]: undefined }))
+    setPicked((p) => ({ ...p, [thread.id]: undefined }))
     if (running) setQueued((q) => ({ ...q, [thread.id]: message }))
     else deliver(thread.id, message)
   }
@@ -143,7 +156,8 @@ export function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || settingsOpen) return
+      // An open dialog (settings, folder, preview) takes Esc for itself.
+      if (event.key !== "Escape" || event.isComposing || document.querySelector("dialog[open]")) return
       if (thread && running) {
         event.preventDefault()
         stop(thread.id)
@@ -151,7 +165,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [thread, running, settingsOpen, stop])
+  }, [thread, running, stop])
 
   useEffect(() => {
     const root = document.documentElement
@@ -172,11 +186,19 @@ export function App() {
   return (
     <div className="layout">
       <Sidebar
+        projects={state.projects}
+        onAddFolder={() => setFolderOpen(true)}
+        onNewThread={newThread}
+        onRemoveProject={(project) => {
+          const count = Object.values(state.threads).filter((t) => t.cwd === project.path).length
+          const warning = count > 0 ? ` a smazat ${count} threadů i s přílohami? Nejde to vrátit` : ""
+          if (!confirm(`Odebrat složku „${folderName(project.path)}“${warning}? Soubory na disku zůstanou.`)) return
+          api.removeProject(project.id).catch(report)
+        }}
         threads={Object.values(state.threads)}
         selectedId={thread?.id}
         needsAttention={needsAttention}
         onSelect={select}
-        onNew={newThread}
         onSettings={() => setSettingsOpen(true)}
       />
       <main>
@@ -197,8 +219,10 @@ export function App() {
                 providers={providers}
                 provider={thread.provider}
                 model={thread.model}
+                effort={thread.effort ?? ""}
                 disabled={running || thread.status === "closed"}
                 onChange={(provider, model) => api.updateThread(thread.id, { provider, model }).catch(report)}
+                onEffort={(effort) => api.updateThread(thread.id, { effort }).catch(report)}
               />
               {total && (
                 <span className="total" title={`z toho z cache: ${formatTokens(total.cached)}`}>
@@ -227,27 +251,9 @@ export function App() {
               </button>
             </header>
             <div className="agentbar">
-              <label>
-                Složka
-                <input
-                  key={`${thread.id}:${thread.cwd}`}
-                  aria-label="Pracovní složka"
-                  defaultValue={thread.cwd}
-                  disabled={running || thread.status === "closed"}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") event.currentTarget.blur()
-                  }}
-                  onBlur={(event) => {
-                    const field = event.currentTarget
-                    const cwd = field.value.trim()
-                    if (cwd === thread.cwd) return
-                    api.updateThread(thread.id, { cwd }).catch((cause: unknown) => {
-                      field.value = thread.cwd
-                      report(cause)
-                    })
-                  }}
-                />
-              </label>
+              <span className="cwd" title="Pracovní složka">
+                📁 {thread.cwd}
+              </span>
               <label>
                 Oprávnění
                 <ModeSelect
@@ -259,7 +265,7 @@ export function App() {
               </label>
             </div>
             <Messages
-              key={thread.id}
+              key={`messages:${thread.id}`}
               threadId={thread.id}
               messages={thread.messages}
               activity={state.activity[thread.id]}
@@ -274,18 +280,25 @@ export function App() {
             />
             {thread.status === "open" ? (
               <Composer
-                key={thread.id}
+                key={`composer:${thread.id}`}
                 threadId={thread.id}
                 provider={thread.provider}
                 cwd={thread.cwd}
                 attachments={files[thread.id] ?? []}
                 uploading={uploading[thread.id] ?? 0}
-                onFiles={(picked) => addFiles(thread.id, picked)}
+                onFiles={(chosen) => addFiles(thread.id, chosen)}
                 onRemoveFile={(fileId) =>
                   setFiles((f) => ({ ...f, [thread.id]: f[thread.id]?.filter((a) => a.id !== fileId) }))
                 }
                 onError={report}
                 value={drafts[thread.id] ?? ""}
+                issues={picked[thread.id] ?? []}
+                onPickIssue={(issue) =>
+                  setPicked((p) => ({
+                    ...p,
+                    [thread.id]: [...(p[thread.id] ?? []).filter((i) => i.number !== issue.number), issue]
+                  }))
+                }
                 running={running}
                 hasQueued={queued[thread.id] !== undefined}
                 sendKey={settings.sendKey}
@@ -301,13 +314,26 @@ export function App() {
         ) : (
           <div className="welcome">
             <h1>ai-hub</h1>
-            <p>Vyber thread vlevo, nebo založ nový.</p>
-            <button type="button" className="primary" onClick={newThread}>
-              + Nový chat
+            <p>
+              {state.projects.length === 0
+                ? "Začni přidáním složky, ve které chceš pracovat."
+                : "Vyber thread vlevo, nebo u složky založ nový."}
+            </p>
+            <button type="button" className="primary" onClick={() => setFolderOpen(true)}>
+              + Přidat složku
             </button>
           </div>
         )}
       </main>
+      {folderOpen && (
+        <FolderDialog
+          onClose={() => setFolderOpen(false)}
+          onChoose={(path) => {
+            setFolderOpen(false)
+            api.createProject(path).catch(report)
+          }}
+        />
+      )}
       {settingsOpen && (
         <SettingsDialog
           settings={settings}

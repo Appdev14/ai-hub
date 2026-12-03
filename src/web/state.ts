@@ -1,11 +1,12 @@
 import { useEffect, useReducer } from "react"
-import type { Activity, Approval, ProviderInfo, ServerEvent, Settings, Thread } from "../shared/schema.ts"
+import type { Activity, Approval, Project, ProviderInfo, ServerEvent, Settings, Thread } from "../shared/schema.ts"
 
 export interface State {
   readonly loaded: boolean
   readonly connected: boolean
   readonly unauthorized: boolean
   readonly approvals: Readonly<Record<string, ReadonlyArray<Approval>>>
+  readonly projects: ReadonlyArray<Project>
   readonly threads: Readonly<Record<string, Thread>>
   readonly settings: Settings | undefined
   readonly providers: ReadonlyArray<ProviderInfo>
@@ -17,6 +18,7 @@ export const initialState: State = {
   connected: false,
   unauthorized: false,
   approvals: {},
+  projects: [],
   threads: {},
   settings: undefined,
   providers: [],
@@ -43,6 +45,7 @@ export const reducer = (state: State, action: Action): State => {
         connected: true,
         unauthorized: false,
         approvals: action.approvals,
+        projects: action.projects,
         threads: Object.fromEntries(action.threads.map((t) => [t.id, t])),
         settings: action.settings,
         providers: action.providers
@@ -75,6 +78,8 @@ export const reducer = (state: State, action: Action): State => {
       const { [action.threadId]: _gone, ...threads } = state.threads
       return { ...state, threads }
     }
+    case "projects":
+      return { ...state, projects: action.projects }
     case "settings":
       return { ...state, settings: action.settings }
   }

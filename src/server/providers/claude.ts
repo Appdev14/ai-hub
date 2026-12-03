@@ -1,8 +1,16 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { accessSync, constants, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { query, type CanUseTool, type PermissionMode as SdkMode, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk"
-import type { PermissionMode, Question, Usage } from "../../shared/schema.ts"
+import {
+  query,
+  type CanUseTool,
+  type EffortLevel,
+  type PermissionMode as SdkMode,
+  type Query,
+  type SDKUserMessage
+} from "@anthropic-ai/claude-agent-sdk"
+import type { ModelInfo, PermissionMode, Question, Usage } from "../../shared/schema.ts"
 import type { Provider, ProviderEvent, TurnRequest } from "./types.ts"
 import { isRecord, killTree, num, str, truncate, withFiles } from "./util.ts"
 
@@ -248,10 +256,10 @@ const promptFor = (request: TurnRequest, ended: Promise<void>): string | AsyncIt
   })()
 }
 
-/** Asks the CLI which slash commands it has here, without sending any message. */
-const commands = async (cwd: string) => {
+/** Starts the CLI only to ask it something; no message is sent, so nothing is billed. */
+const inspect = async <A>(cwd: string, ask: (session: Query) => Promise<A>): Promise<A> => {
   const executable = findExecutable("claude")
-  if (!executable) return []
+  if (!executable) throw new Error("Claude Code CLI nebylo nalezeno")
   const idle = Promise.withResolvers<void>()
   const abort = new AbortController()
   const session = query({
@@ -267,16 +275,41 @@ const commands = async (cwd: string) => {
     }
   })
   try {
-    const list = await Promise.race([
-      session.supportedCommands(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Příkazy se nenačetly včas")), 20_000).unref())
+    return await Promise.race([
+      ask(session),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Claude neodpověděl včas")), 20_000).unref())
     ])
-    return list.map((c) => ({ name: c.name, description: c.description, argumentHint: String(c.argumentHint ?? "") }))
   } finally {
     idle.resolve()
     abort.abort()
   }
 }
+
+const commands = (cwd: string) =>
+  inspect(cwd, async (session) =>
+    (await session.supportedCommands()).map((c) => ({
+      name: c.name,
+      description: c.description,
+      argumentHint: String(c.argumentHint ?? "")
+    })))
+
+/** Used when the CLI cannot be asked. */
+const fallbackModels: ReadonlyArray<ModelInfo> = [{ id: "default", label: "Podle nastavení CLI", efforts: [] }]
+
+export const readClaudeModels = (): Promise<ReadonlyArray<ModelInfo>> =>
+  inspect(homedir(), async (session) =>
+    (await session.supportedModels()).map((model) => {
+      const extra = model as typeof model & { overflow?: boolean; resolvedModel?: string }
+      // "Default" says nothing, so name the model it stands for.
+      const resolved = model.value === "default" ? model.description.split(" · ")[0] : undefined
+      return {
+        id: model.value,
+        label: resolved ? `Výchozí (${resolved})` : model.displayName,
+        description: model.description,
+        efforts: model.supportedEffortLevels ?? [],
+        ...(extra.overflow ? { older: true } : {})
+      }
+    })).catch(() => fallbackModels)
 
 /** Runs one turn through the user's own Claude Code: same tools, settings, MCP servers and CLAUDE.md. */
 const run = async (request: TurnRequest): Promise<void> => {
@@ -306,6 +339,7 @@ const run = async (request: TurnRequest): Promise<void> => {
         cwd: request.cwd,
         ...(request.model === "default" ? {} : { model: request.model }),
         ...(request.resume ? { resume: request.resume } : {}),
+        ...(request.effort ? { effort: request.effort as EffortLevel } : {}),
         permissionMode: sdkModes[request.mode],
         allowDangerouslySkipPermissions: request.mode === "full",
         canUseTool: permissionHandler(request),
@@ -348,19 +382,8 @@ const run = async (request: TurnRequest): Promise<void> => {
   }
 }
 
-export const claudeProvider = (available: boolean): Provider => ({
-  info: {
-    id: "claude",
-    name: "Claude Code",
-    available,
-    models: [
-      { id: "default", label: "Podle nastavení CLI" },
-      { id: "sonnet", label: "Sonnet" },
-      { id: "opus", label: "Opus" },
-      { id: "haiku", label: "Haiku" },
-      { id: "fable", label: "Fable" }
-    ]
-  },
+export const claudeProvider = (available: boolean, models: ReadonlyArray<ModelInfo>): Provider => ({
+  info: { id: "claude", name: "Claude Code", available, models },
   run,
   commands
 })

@@ -2,8 +2,8 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { Context, Effect, Layer } from "effect"
 import type { ProviderId } from "../../shared/schema.ts"
-import { claudeProvider } from "./claude.ts"
-import { codexProvider } from "./codex.ts"
+import { claudeProvider, readClaudeModels } from "./claude.ts"
+import { codexProvider, readCodexModels } from "./codex.ts"
 import { demoProvider } from "./demo.ts"
 import type { Provider } from "./types.ts"
 
@@ -25,6 +25,14 @@ export const ProvidersLive = Layer.effect(
     const [claude, codex] = yield* Effect.all([isInstalled("claude"), isInstalled("codex")], {
       concurrency: 2
     })
-    return { claude: claudeProvider(claude), codex: codexProvider(codex), demo: demoProvider }
+    const [claudeModels, codexModels] = yield* Effect.all([
+      Effect.promise(() => claude ? readClaudeModels() : Promise.resolve([])),
+      Effect.promise(() => codex ? readCodexModels() : Promise.resolve([]))
+    ], { concurrency: 2 })
+    return {
+      claude: claudeProvider(claude, claudeModels),
+      codex: codexProvider(codex, codexModels),
+      demo: demoProvider
+    }
   })
 )

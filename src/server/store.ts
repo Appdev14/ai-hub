@@ -1,11 +1,11 @@
 import { homedir } from "node:os"
 import { Context, Effect, FileSystem, Layer, Path, Schema, Semaphore } from "effect"
-import { AppData, type Settings, type Thread } from "../shared/schema.ts"
+import { randomUUID } from "node:crypto"
+import { AppData, type Project, type Settings, type Thread } from "../shared/schema.ts"
 
 export const defaultSettings: Settings = {
   defaultProvider: "claude",
   defaultModel: "default",
-  defaultCwd: homedir(),
   defaultMode: "ask",
   systemPrompt: "",
   sendKey: "enter",
@@ -15,10 +15,25 @@ export const defaultSettings: Settings = {
 /** The chat-only first version stored this as its whole system prompt. */
 const OLD_SYSTEM_PROMPT = "You are a helpful assistant in a chat application. Answer in the user's language."
 
-export const migrate = (data: AppData): { threads: ReadonlyArray<Thread>; settings: Settings } => {
+export const migrate = (
+  data: AppData
+): { threads: ReadonlyArray<Thread>; settings: Settings; projects: ReadonlyArray<Project> } => {
   const settings: Settings = { ...defaultSettings, ...data.settings }
+  const threads: ReadonlyArray<Thread> = data.threads.map((t) => ({
+    ...t,
+    cwd: t.cwd ?? homedir(),
+    mode: t.mode ?? "ask"
+  }))
+  const projects = [...(data.projects ?? [])]
+  // Every thread must be reachable in the sidebar, so each folder in use gets a project.
+  for (const thread of threads) {
+    if (!projects.some((p) => p.path === thread.cwd)) {
+      projects.push({ id: randomUUID(), path: thread.cwd, createdAt: thread.createdAt })
+    }
+  }
   return {
-    threads: data.threads.map((t) => ({ ...t, cwd: t.cwd ?? settings.defaultCwd, mode: t.mode ?? "ask" })),
+    threads,
+    projects,
     settings: settings.systemPrompt === OLD_SYSTEM_PROMPT ? { ...settings, systemPrompt: "" } : settings
   }
 }
@@ -54,6 +69,8 @@ export class Store extends Context.Service<Store, {
   readonly putThread: (thread: Thread) => void
   readonly deleteThread: (id: string) => void
   readonly settings: () => Settings
+  readonly projects: () => ReadonlyArray<Project>
+  readonly putProjects: (projects: ReadonlyArray<Project>) => void
   readonly putSettings: (settings: Settings) => void
   readonly save: Effect.Effect<void>
 }>()("ai-hub/Store") {}
@@ -86,11 +103,12 @@ export const StoreLive = (dataDir: string) =>
       const loaded = migrate(initial)
       const threads = new Map(loaded.threads.map((t) => [t.id, recover(t)]))
       let settings = loaded.settings
+      let projects = loaded.projects
       const lock = Semaphore.makeUnsafe(1)
 
       const save = lock.withPermit(
         Effect.suspend(() => {
-          const data: AppData = { threads: [...threads.values()], settings }
+          const data: AppData = { threads: [...threads.values()], settings, projects }
           const temp = `${file}.tmp`
           return fs.writeFileString(temp, JSON.stringify(data), { mode: 0o600 }).pipe(
             Effect.andThen(fs.rename(temp, file))
@@ -107,6 +125,10 @@ export const StoreLive = (dataDir: string) =>
         putThread: (thread) => void threads.set(thread.id, thread),
         deleteThread: (id) => void threads.delete(id),
         settings: () => settings,
+        projects: () => projects,
+        putProjects: (next) => {
+          projects = next
+        },
         putSettings: (next) => {
           settings = next
         },

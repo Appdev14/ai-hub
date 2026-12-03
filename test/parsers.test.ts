@@ -1,9 +1,12 @@
+import { homedir } from "node:os"
 import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import { safeName } from "../src/server/attachments.ts"
 import { reject } from "../src/server/guard.ts"
 import { slashCommand } from "../src/server/providers/util.ts"
-import { matchCommands } from "../src/web/CommandMenu.tsx"
+import { parseIssues } from "../src/server/folders.ts"
+import { previewKind } from "../src/shared/files.ts"
+import { issueTrigger, matchCommands, matchIssues, mentioned, splitMentions } from "../src/web/triggers.ts"
 import { searchThreads } from "../src/web/search.ts"
 import { buildPrompt } from "../src/server/prompt.ts"
 import { claudeMapper } from "../src/server/providers/claude.ts"
@@ -32,6 +35,7 @@ const thread: Thread = {
 
 const turn = (asked: Array<ApprovalRequest>, behavior: "allow" | "deny"): TurnRequest => ({
   model: "default",
+  effort: undefined,
   prompt: "",
   files: [],
   instructions: "",
@@ -177,9 +181,11 @@ describe("data from the chat-only version", () => {
         theme: "dark"
       }
     }
-    const { settings, threads } = migrate(Schema.decodeUnknownSync(AppData)(old))
+    const { projects, settings, threads } = migrate(Schema.decodeUnknownSync(AppData)(old))
     expect(settings).toMatchObject({ systemPrompt: "", defaultMode: "ask", theme: "dark" })
-    expect(threads[0]).toMatchObject({ mode: "ask", cwd: settings.defaultCwd })
+    expect(threads[0]).toMatchObject({ mode: "ask", cwd: homedir() })
+    // Old threads get a folder so they stay reachable in the sidebar.
+    expect(projects.map((p) => p.path)).toEqual([homedir()])
   })
 })
 
@@ -227,5 +233,37 @@ describe("attachment names", () => {
     expect(safeName("..\\..\\a b.png")).toBe("a b.png")
     expect(safeName(".bashrc")).toBe("bashrc")
     expect(safeName("..")).toBe("soubor")
+  })
+})
+
+describe("issue mentions", () => {
+  const issues = parseIssues(JSON.stringify([
+    { number: 1, title: "Staré", url: "u1", state: "CLOSED" },
+    { number: 12, title: "Řešit přihlášení", url: "u12", state: "OPEN" }
+  ]))
+
+  it("triggers on # before the caret but not inside words or headings", () => {
+    expect(issueTrigger("fix #1", 6)).toEqual({ start: 4, query: "1" })
+    expect(issueTrigger("a#1", 3)).toBeUndefined()
+    expect(issueTrigger("# Nadpis", 8)).toBeUndefined()
+  })
+
+  it("finds by number or title, open ones first", () => {
+    expect(matchIssues(issues, "").map((i) => i.number)).toEqual([12, 1])
+    expect(matchIssues(issues, "prihl")[0]?.number).toBe(12)
+  })
+
+  it("highlights only picked references that are still intact", () => {
+    const picked = [{ number: 1, title: "x", url: "u" }]
+    expect(splitMentions("#1 a #12", picked).map((p) => Boolean(p.issue))).toEqual([true, false, false])
+    expect(mentioned("#12", picked)).toEqual([])
+    expect(mentioned("viz #1.", picked)).toEqual(picked)
+  })
+})
+
+describe("previews", () => {
+  it("chooses a renderer by file name", () => {
+    expect(["a.PNG", "a.pdf", "a.docx", "a.ts", "Makefile", "a.zip"].map(previewKind))
+      .toEqual(["image", "pdf", "office", "text", "text", "none"])
   })
 })

@@ -35,16 +35,17 @@ export function SettingsDialog({ settings, providers, onSave, onClose }: Props) 
             providers={providers}
             provider={draft.defaultProvider}
             model={draft.defaultModel}
-            onChange={(defaultProvider, defaultModel) => setDraft({ ...draft, defaultProvider, defaultModel })}
+            effort={draft.defaultEffort ?? ""}
+            onChange={(defaultProvider, defaultModel) => {
+              const { defaultEffort: _effort, ...rest } = draft
+              setDraft({ ...rest, defaultProvider, defaultModel })
+            }}
+            onEffort={(effort) => {
+              const { defaultEffort: _effort, ...rest } = draft
+              setDraft(effort ? { ...rest, defaultEffort: effort } : rest)
+            }}
           />
         </fieldset>
-        <label>
-          Výchozí pracovní složka
-          <input
-            value={draft.defaultCwd}
-            onChange={(event) => setDraft({ ...draft, defaultCwd: event.target.value })}
-          />
-        </label>
         <label>
           Výchozí oprávnění
           <ModeSelect

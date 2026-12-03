@@ -7,6 +7,10 @@ import {
   type Approval,
   type Attachment,
   type CommandInfo,
+  type FolderListing,
+  type IssueList,
+  type IssueRef,
+  type Project,
   type Decision,
   type Message,
   type ProviderId,
@@ -20,7 +24,9 @@ import {
 } from "../shared/schema.ts"
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
 import { attachmentFiles } from "./attachments.ts"
-import { buildPrompt, titleFrom } from "./prompt.ts"
+import { listFolders, listIssues } from "./folders.ts"
+import { previewPdf } from "./preview.ts"
+import { buildPrompt, titleFrom, withIssues } from "./prompt.ts"
 import { Providers } from "./providers/index.ts"
 import type { ApprovalRequest, ProviderEvent, StoredFile, TurnRequest } from "./providers/types.ts"
 import { Store } from "./store.ts"
@@ -35,10 +41,20 @@ type ChatEffect<A = void> = Effect.Effect<A, ChatError>
 
 export class Chat extends Context.Service<Chat, {
   readonly events: Stream.Stream<ServerEvent>
-  readonly createThread: (provider: ProviderId, model: string) => ChatEffect<Thread>
+  readonly createThread: (projectId: string, provider: ProviderId, model: string) => ChatEffect<Thread>
+  readonly createProject: (path: string) => ChatEffect<Project>
+  readonly removeProject: (id: string) => ChatEffect
+  readonly folders: (path: string, hidden: boolean) => ChatEffect<FolderListing>
+  readonly issues: (cwd: string) => ChatEffect<IssueList>
+  readonly preview: (id: string, attachmentId: string) => ChatEffect<string>
   readonly updateThread: (id: string, patch: UpdateThreadBody) => ChatEffect
   readonly deleteThread: (id: string) => ChatEffect
-  readonly send: (id: string, text: string, attachments: ReadonlyArray<string>) => ChatEffect
+  readonly send: (
+    id: string,
+    text: string,
+    attachments: ReadonlyArray<string>,
+    issues: ReadonlyArray<IssueRef>
+  ) => ChatEffect
   readonly upload: (id: string, name: string, data: string) => ChatEffect<Attachment>
   readonly attachment: (id: string, attachmentId: string) => ChatEffect<StoredFile>
   readonly commands: (provider: ProviderId, cwd: string) => ChatEffect<ReadonlyArray<CommandInfo>>
@@ -91,6 +107,8 @@ export const ChatLive = Layer.effect(
 
     const emit = (event: ServerEvent) => void PubSub.publishUnsafe(hub, event)
     const publish = (event: ServerEvent) => Effect.sync(() => emit(event))
+    // Removing the fiber interrupts it, which stops the CLI.
+    const stop = (id: string) => FiberMap.remove(running, id)
     const providerInfos = (): ReadonlyArray<ProviderInfo> => Object.values(providers).map((p) => p.info)
 
     const approvalsFor = (threadId: string) =>
@@ -139,6 +157,18 @@ export const ChatLive = Layer.effect(
         ? Effect.void
         : Effect.fail(new ChatError({ status: 400, message: `Neznámý model ${model} pro ${info.name}` }))
     }
+
+    const supportsEffort = (provider: ProviderId, model: string, effort: string) =>
+      providers[provider].info.models.some((m) => m.id === model && m.efforts.includes(effort))
+
+    const removeThread = (id: string) =>
+      Effect.gen(function*() {
+        yield* stop(id)
+        remembered.delete(id)
+        store.deleteThread(id)
+        files.removeThread(id)
+        yield* publish({ type: "deleted", threadId: id })
+      })
 
     const updateMessage = (threadId: string, messageId: string, patch: Partial<Message>) => {
       const thread = store.thread(threadId)
@@ -211,6 +241,7 @@ export const ChatLive = Layer.effect(
         })
         const request: TurnRequest = {
           model: thread.model,
+          effort: thread.effort,
           prompt,
           files: attached,
           instructions: store.settings().systemPrompt,
@@ -266,7 +297,12 @@ export const ChatLive = Layer.effect(
       return provider.pipe(Effect.onExit(finish), Effect.ignore)
     }
 
-    const send = (id: string, text: string, attachmentIds: ReadonlyArray<string>) =>
+    const send = (
+      id: string,
+      text: string,
+      attachmentIds: ReadonlyArray<string>,
+      issues: ReadonlyArray<IssueRef>
+    ) =>
       Effect.gen(function*() {
         const thread = yield* requireThread(id)
         if (text.trim() === "" && attachmentIds.length === 0) {
@@ -290,9 +326,10 @@ export const ChatLive = Layer.effect(
 
         const session = thread.session
         const resume = session?.provider === thread.provider && session.cwd === thread.cwd ? session.id : undefined
+        const asked = withIssues(text, issues)
         const prompt = resume
-          ? text
-          : buildPrompt(thread.messages, text, (a) => files.find(id, a.id)?.path ?? a.name)
+          ? asked
+          : buildPrompt(thread.messages, asked, (a) => files.find(id, a.id)?.path ?? a.name)
         const now = Date.now()
         const question: Message = {
           id: randomUUID(),
@@ -302,7 +339,8 @@ export const ChatLive = Layer.effect(
           status: "done",
           ...(attached.length > 0
             ? { attachments: attached.map(({ path: _path, ...attachment }) => attachment) }
-            : {})
+            : {}),
+          ...(issues.length > 0 ? { issues } : {})
         }
         const reply: Message = {
           id: randomUUID(),
@@ -312,7 +350,8 @@ export const ChatLive = Layer.effect(
           createdAt: now,
           status: "streaming",
           provider: thread.provider,
-          model: thread.model
+          model: thread.model,
+          ...(thread.effort ? { effort: thread.effort } : {})
         }
         const next: Thread = {
           ...thread,
@@ -327,9 +366,6 @@ export const ChatLive = Layer.effect(
         yield* FiberMap.run(running, id, runTurn(next, reply, prompt, attached, resume), { startImmediately: true })
       })
 
-    // Removing the fiber interrupts it, which stops the CLI.
-    const stop = (id: string) => FiberMap.remove(running, id)
-
     return {
       // Subscribe before reading the snapshot so nothing falls between the two.
       events: Stream.unwrap(
@@ -340,24 +376,30 @@ export const ChatLive = Layer.effect(
               threads: store.threads(),
               settings: store.settings(),
               providers: providerInfos(),
+              projects: store.projects(),
               approvals: Object.fromEntries(store.threads().map((t) => [t.id, approvalsFor(t.id)]))
             })
           ).pipe(Stream.concat(Stream.fromSubscription(subscription))))
       ),
 
-      createThread: (provider, model) =>
+      createThread: (projectId, provider, model) =>
         lock.withPermit(
           Effect.gen(function*() {
             yield* requireModel(provider, model)
+            const project = store.projects().find((p) => p.id === projectId)
+            if (!project) return yield* new ChatError({ status: 404, message: "Projekt neexistuje" })
             const now = Date.now()
             const settings = store.settings()
             const thread: Thread = {
               id: randomUUID(),
-              title: "Nový chat",
+              title: "Nový thread",
               status: "open",
               provider,
               model,
-              cwd: settings.defaultCwd,
+              ...(settings.defaultEffort && supportsEffort(provider, model, settings.defaultEffort)
+                ? { effort: settings.defaultEffort }
+                : {}),
+              cwd: project.path,
               mode: settings.defaultMode,
               createdAt: now,
               updatedAt: now,
@@ -376,21 +418,29 @@ export const ChatLive = Layer.effect(
             const provider = patch.provider ?? before.provider
             const model = patch.model ?? before.model
             const mode = patch.mode ?? before.mode
-            const cwd = patch.cwd === undefined ? before.cwd : yield* directory(patch.cwd)
             const modelChanged = provider !== before.provider || model !== before.model
+            const wanted = patch.effort ?? before.effort ?? ""
+            const effortOk = wanted !== "" && supportsEffort(provider, model, wanted)
+            // A new model may not know the old effort; asking for an unknown one is an error.
+            if (patch.effort && !effortOk) {
+              return yield* new ChatError({ status: 400, message: `Model ${model} neumí úroveň ${patch.effort}` })
+            }
+            const effort = effortOk ? wanted : undefined
             if (modelChanged) yield* requireModel(provider, model)
-            if ((modelChanged || mode !== before.mode || cwd !== before.cwd) && (yield* FiberMap.has(running, id))) {
+            const settingsChanged = modelChanged || mode !== before.mode || effort !== before.effort
+            if (settingsChanged && (yield* FiberMap.has(running, id))) {
               return yield* new ChatError({ status: 409, message: "Během odpovědi to nelze měnit" })
             }
             if (patch.status === "closed") yield* stop(id)
             if (mode !== before.mode) remembered.delete(id)
             const thread = yield* requireThread(id)
+            const { effort: _effort, ...rest } = thread
             yield* putThread({
-              ...thread,
+              ...rest,
+              ...(effort ? { effort } : {}),
               provider,
               model,
               mode,
-              cwd,
               status: patch.status ?? thread.status,
               updatedAt: Date.now()
             })
@@ -402,16 +452,61 @@ export const ChatLive = Layer.effect(
         lock.withPermit(
           Effect.gen(function*() {
             yield* requireThread(id)
-            yield* stop(id)
-            remembered.delete(id)
-            store.deleteThread(id)
-            files.removeThread(id)
-            yield* publish({ type: "deleted", threadId: id })
+            yield* removeThread(id)
             yield* store.save
           })
         ),
 
-      send: (id, text, attachments) => lock.withPermit(send(id, text, attachments)),
+      send: (id, text, attachments, issues) => lock.withPermit(send(id, text, attachments, issues)),
+
+      createProject: (path) =>
+        lock.withPermit(
+          Effect.gen(function*() {
+            const folder = yield* directory(path)
+            const existing = store.projects().find((p) => p.path === folder)
+            if (existing) return existing
+            const project: Project = { id: randomUUID(), path: folder, createdAt: Date.now() }
+            store.putProjects([...store.projects(), project])
+            yield* publish({ type: "projects", projects: store.projects() })
+            yield* store.save
+            return project
+          })
+        ),
+
+      removeProject: (id) =>
+        lock.withPermit(
+          Effect.gen(function*() {
+            const project = store.projects().find((p) => p.id === id)
+            if (!project) return yield* new ChatError({ status: 404, message: "Projekt neexistuje" })
+            for (const thread of store.threads().filter((t) => t.cwd === project.path)) {
+              yield* removeThread(thread.id)
+            }
+            store.putProjects(store.projects().filter((p) => p.id !== id))
+            yield* publish({ type: "projects", projects: store.projects() })
+            yield* store.save
+          })
+        ),
+
+      folders: (path, hidden) =>
+        Effect.gen(function*() {
+          const folder = yield* directory(path || homedir())
+          return yield* Effect.try({
+            try: () => listFolders(folder, hidden),
+            catch: () => new ChatError({ status: 400, message: `Složku nejde přečíst: ${folder}` })
+          })
+        }),
+
+      issues: (cwd) => Effect.flatMap(directory(cwd), (folder) => Effect.promise(() => listIssues(folder))),
+
+      preview: (id, attachmentId) =>
+        Effect.gen(function*() {
+          yield* requireThread(id)
+          const file = yield* requireFile(id, attachmentId)
+          return yield* Effect.tryPromise({
+            try: () => previewPdf(file),
+            catch: (error) => new ChatError({ status: 409, message: `Náhled nejde vytvořit: ${String(error)}` })
+          })
+        }),
 
       upload: (id, name, data) =>
         Effect.gen(function*() {
@@ -466,9 +561,8 @@ export const ChatLive = Layer.effect(
         lock.withPermit(
           Effect.gen(function*() {
             yield* requireModel(settings.defaultProvider, settings.defaultModel)
-            const next = { ...settings, defaultCwd: yield* directory(settings.defaultCwd) }
-            store.putSettings(next)
-            yield* publish({ type: "settings", settings: next })
+            store.putSettings(settings)
+            yield* publish({ type: "settings", settings })
             yield* store.save
           })
         )

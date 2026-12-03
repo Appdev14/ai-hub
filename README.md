@@ -30,8 +30,10 @@ Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web`. Kontrola:
 
 ## Co umí
 
-- Výběr AI a modelu pro každý thread.
-- Pracovní složka a režim oprávnění pro každý thread.
+- Tlačítko `+` přidá lokální složku, `+` u složky v ní založí thread. Složka je pracovním adresářem agenta.
+- Pro každý thread AI, konkrétní model, effort a režim oprávnění. Seznam modelů a úrovní se při startu čte z CLI.
+- `#` nabídne issues z GitHub repozitáře složky. Vybrané číslo se zvýrazní a model k němu dostane název a odkaz. `Esc` nechá `#` jako obyčejný text. Potřebuje přihlášené `gh`.
+- Náhledy příloh: obrázky, PDF, text a kód, kancelářské dokumenty (převádí LibreOffice).
 - Žádosti o schválení příkazů a úprav, otázky od agenta, „Povolit pro tento chat“.
 - Průběžný text, volání nástrojů s výstupem, stav, časomíra a tokeny.
 - Přerušení tlačítkem nebo `Esc` ukončí CLI i běžící příkaz. Konverzace pak pokračuje v téže session.
@@ -67,6 +69,8 @@ Server umí spustit na počítači cokoli. Poslouchá jen na `127.0.0.1`, vyžad
 
 - Příkazy Claude Code, které fungují jen v interaktivním terminálu, v nabídce nejsou nebo nic neudělají.
 - Nahrané, ale neodeslané přílohy zůstanou na disku do smazání chatu.
+- Nabídka `#` bere nejvýš 200 issues, bez pull requestů.
+- Odebrání složky smaže i její thready a přílohy, soubory ve složce ne.
 - Pokud Codex hlásí `bwrap: loopback: Failed RTM_NEWADDR`, jeho sandbox blokuje AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). Týká se to i Codexu v terminálu.
 - Příkazy spuštěné na pozadí neběží dál po skončení tahu.
 - Fronta zpráv žije jen v otevřené kartě prohlížeče.

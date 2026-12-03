@@ -8,8 +8,8 @@ export const demoProvider: Provider = {
     name: "Demo (bez AI)",
     available: true,
     models: [
-      { id: "demo-fast", label: "Demo rychlé" },
-      { id: "demo-slow", label: "Demo pomalé" }
+      { id: "demo-fast", label: "Demo rychlé", efforts: ["low", "high"] },
+      { id: "demo-slow", label: "Demo pomalé", efforts: [] }
     ]
   },
   commands: async () => [{ name: "tool", description: "Ukáže schvalování příkazu", argumentHint: "" }],

@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm"
 import type { Activity, Attachment, Message, Part, ToolPart } from "../shared/schema.ts"
 import { AttachmentList } from "./AttachmentList.tsx"
 import { formatDuration, formatTokens } from "./format.ts"
+import { splitMentions } from "./triggers.ts"
 
 const components: Components = {
   a: ({ href, children }) => (
@@ -83,7 +84,16 @@ const MessageView = memo(function MessageView({
     return (
       <article className="message user">
         <AttachmentList threadId={threadId} attachments={message.attachments ?? []} />
-        {message.text}
+        {splitMentions(message.text, message.issues ?? []).map((segment, at) =>
+          segment.issue ? (
+            // oxlint-disable-next-line react/no-array-index-key
+            <a key={at} className="mention" href={segment.issue.url} title={segment.issue.title} target="_blank" rel="noreferrer">
+              {segment.text}
+            </a>
+          ) : (
+            segment.text
+          )
+        )}
       </article>
     )
   }
@@ -92,6 +102,7 @@ const MessageView = memo(function MessageView({
     <article className="message assistant">
       <header>
         {message.provider} · {message.model}
+        {message.effort && ` · ${message.effort}`}
       </header>
       {/* Parts only ever get appended or replaced in place, so the index is a stable key. */}
       {(message.parts ?? [{ type: "text" as const, text: message.text }]).map((part, index) => (

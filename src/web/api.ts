@@ -2,6 +2,10 @@ import type {
   Attachment,
   CommandInfo,
   Decision,
+  FolderListing,
+  IssueList,
+  IssueRef,
+  Project,
   ProviderId,
   Settings,
   Thread,
@@ -22,6 +26,9 @@ const base64 = (file: File) =>
     reader.readAsDataURL(file)
   })
 
+const get = async <A>(url: string, params: Record<string, string>) =>
+  read<A>(await fetch(`${url}?${new URLSearchParams(params)}`))
+
 const request = async <A>(method: string, url: string, body: unknown = {}): Promise<A> => {
   const response = await fetch(url, {
     method,
@@ -32,16 +39,21 @@ const request = async <A>(method: string, url: string, body: unknown = {}): Prom
 }
 
 export const api = {
-  createThread: (provider: ProviderId, model: string) =>
-    request<Thread>("POST", "/api/threads", { provider, model }),
+  createThread: (projectId: string, provider: ProviderId, model: string) =>
+    request<Thread>("POST", "/api/threads", { projectId, provider, model }),
+  createProject: (path: string) => request<Project>("POST", "/api/projects", { path }),
+  removeProject: (id: string) => request("DELETE", `/api/projects/${id}`),
+  folders: (path: string, hidden: boolean) =>
+    get<FolderListing>("/api/folders", { path, hidden: hidden ? "1" : "0" }),
+  issues: (cwd: string) => get<IssueList>("/api/issues", { cwd }),
   updateThread: (id: string, patch: UpdateThreadBody) => request("PATCH", `/api/threads/${id}`, patch),
   deleteThread: (id: string) => request("DELETE", `/api/threads/${id}`),
-  send: (id: string, text: string, attachments: ReadonlyArray<string>) =>
-    request("POST", `/api/threads/${id}/messages`, { text, attachments }),
+  send: (id: string, text: string, attachments: ReadonlyArray<string>, issues: ReadonlyArray<IssueRef>) =>
+    request("POST", `/api/threads/${id}/messages`, { text, attachments, issues }),
   upload: async (id: string, file: File) =>
     request<Attachment>("POST", `/api/threads/${id}/attachments`, { name: file.name, data: await base64(file) }),
-  commands: async (provider: ProviderId, cwd: string) =>
-    read<ReadonlyArray<CommandInfo>>(await fetch(`/api/commands?${new URLSearchParams({ provider, cwd })}`)),
+  commands: (provider: ProviderId, cwd: string) =>
+    get<ReadonlyArray<CommandInfo>>("/api/commands", { provider, cwd }),
   interrupt: (id: string) => request("POST", `/api/threads/${id}/interrupt`),
   decide: (threadId: string, approvalId: string, decision: Decision) =>
     request("POST", `/api/threads/${threadId}/approvals/${approvalId}`, decision),

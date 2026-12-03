@@ -54,6 +54,31 @@ export interface CommandInfo {
 }
 
 
+/** A GitHub issue the user picked with "#". */
+export const IssueRef = Schema.Struct({ number: Schema.Number, title: Schema.String, url: Schema.String })
+export type IssueRef = typeof IssueRef.Type
+
+export interface Issue extends IssueRef {
+  readonly state: "OPEN" | "CLOSED"
+}
+
+export interface IssueList {
+  readonly issues: ReadonlyArray<Issue>
+  /** Why there are none, e.g. the folder has no GitHub repository. */
+  readonly reason?: string
+}
+
+export interface FolderListing {
+  readonly path: string
+  readonly parent: string | null
+  readonly folders: ReadonlyArray<string>
+  readonly isRepo: boolean
+}
+
+/** A local folder that groups threads. Threads belong to it through their `cwd`. */
+export const Project = Schema.Struct({ id: Schema.String, path: Schema.String, createdAt: Schema.Number })
+export type Project = typeof Project.Type
+
 export const Message = Schema.Struct({
   id: Schema.String,
   role: Schema.Literals(["user", "assistant"]),
@@ -67,7 +92,9 @@ export const Message = Schema.Struct({
   /** Answer as an ordered mix of text and tool calls. `text` holds the text alone. */
   parts: Schema.optionalKey(Schema.Array(Part)),
   error: Schema.optionalKey(Schema.String),
-  attachments: Schema.optionalKey(Schema.Array(Attachment))
+  attachments: Schema.optionalKey(Schema.Array(Attachment)),
+  issues: Schema.optionalKey(Schema.Array(IssueRef)),
+  effort: Schema.optionalKey(Schema.String)
 })
 export type Message = typeof Message.Type
 
@@ -86,6 +113,8 @@ export const Thread = Schema.Struct({
   status: Schema.Literals(["open", "closed"]),
   provider: ProviderId,
   model: Schema.String,
+  /** Reasoning effort; absent means the CLI's own default. */
+  effort: Schema.optionalKey(Schema.String),
   cwd: Schema.String,
   mode: PermissionMode,
   createdAt: Schema.Number,
@@ -98,7 +127,7 @@ export type Thread = typeof Thread.Type
 export const Settings = Schema.Struct({
   defaultProvider: ProviderId,
   defaultModel: Schema.String,
-  defaultCwd: Schema.String,
+  defaultEffort: Schema.optionalKey(Schema.String),
   defaultMode: PermissionMode,
   /** Appended to the CLI's own system prompt. */
   systemPrompt: Schema.String,
@@ -118,15 +147,19 @@ export const AppData = Schema.Struct({
   ),
   settings: Schema.Struct({
     ...Settings.fields,
-    defaultCwd: Schema.optionalKey(Schema.String),
     defaultMode: Schema.optionalKey(PermissionMode)
-  })
+  }),
+  projects: Schema.optionalKey(Schema.Array(Project))
 })
 export type AppData = typeof AppData.Type
 
 export interface ModelInfo {
   readonly id: string
   readonly label: string
+  readonly description?: string
+  /** Reasoning efforts the model accepts, weakest first. */
+  readonly efforts: ReadonlyArray<string>
+  readonly older?: boolean
 }
 
 export interface ProviderInfo {
@@ -162,6 +195,7 @@ export type ServerEvent =
       readonly threads: ReadonlyArray<Thread>
       readonly settings: Settings
       readonly providers: ReadonlyArray<ProviderInfo>
+      readonly projects: ReadonlyArray<Project>
       readonly approvals: Readonly<Record<string, ReadonlyArray<Approval>>>
     }
   | { readonly type: "approvals"; readonly threadId: string; readonly approvals: ReadonlyArray<Approval> }
@@ -185,11 +219,15 @@ export type ServerEvent =
   | { readonly type: "activity"; readonly threadId: string; readonly activity: Activity }
   | { readonly type: "deleted"; readonly threadId: string }
   | { readonly type: "settings"; readonly settings: Settings }
+  | { readonly type: "projects"; readonly projects: ReadonlyArray<Project> }
 
 export const CreateThreadBody = Schema.Struct({
+  projectId: Schema.String,
   provider: ProviderId,
   model: Schema.String
 })
+
+export const CreateProjectBody = Schema.Struct({ path: Schema.String })
 
 export const DecisionBody = Schema.Struct({
   behavior: Schema.Literals(["allow", "allow-always", "deny"]),
@@ -200,7 +238,8 @@ export type Decision = typeof DecisionBody.Type
 export const UpdateThreadBody = Schema.Struct({
   provider: Schema.optionalKey(ProviderId),
   model: Schema.optionalKey(Schema.String),
-  cwd: Schema.optionalKey(Schema.String),
+  /** Empty string goes back to the CLI default. */
+  effort: Schema.optionalKey(Schema.String),
   mode: Schema.optionalKey(PermissionMode),
   status: Schema.optionalKey(Schema.Literals(["open", "closed"]))
 })
@@ -208,7 +247,8 @@ export type UpdateThreadBody = typeof UpdateThreadBody.Type
 
 export const SendMessageBody = Schema.Struct({
   text: Schema.String,
-  attachments: Schema.optionalKey(Schema.Array(Schema.String))
+  attachments: Schema.optionalKey(Schema.Array(Schema.String)),
+  issues: Schema.optionalKey(Schema.Array(IssueRef))
 })
 
 export const UploadBody = Schema.Struct({

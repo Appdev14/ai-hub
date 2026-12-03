@@ -1,7 +1,5 @@
 import { spawn } from "node:child_process"
-import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
 import { createInterface } from "node:readline"
 import type { CommandInfo, ModelInfo, PermissionMode, Question, ToolPart, Usage } from "../../shared/schema.ts"
 import type { Provider, ProviderEvent, TurnRequest } from "./types.ts"
@@ -347,6 +345,7 @@ const run = (request: TurnRequest): Promise<void> => {
         : undefined
       await connection.call("turn/start", {
         threadId,
+        ...(request.effort ? { effort: request.effort } : {}),
         input: [
           { type: "text", text: withFiles(request.prompt, request.files), text_elements: [] },
           ...request.files
@@ -389,27 +388,42 @@ const run = (request: TurnRequest): Promise<void> => {
     })
 }
 
-export const readCodexModels = (): ReadonlyArray<ModelInfo> => {
-  const configured = { id: "default", label: "Podle nastavení CLI" }
+const parseModel = (model: JsonRecord): ModelInfo => ({
+  id: str(model.model),
+  label: str(model.displayName) || str(model.model),
+  description: str(model.description),
+  efforts: (Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [])
+    .filter(isRecord)
+    .map((e) => str(e.reasoningEffort))
+})
+
+export const readCodexModels = async (): Promise<ReadonlyArray<ModelInfo>> => {
+  // "default" leaves model and effort to the user's config.toml.
+  const configured: ModelInfo = { id: "default", label: "Podle nastavení CLI", efforts: [] }
+  const connection = connect(homedir(), {
+    notification: () => {},
+    serverRequest: async () => undefined,
+    failed: () => {}
+  })
+  const timeout = setTimeout(() => void connection.stop(), 15_000)
   try {
-    const home = process.env.CODEX_HOME ?? join(homedir(), ".codex")
-    const cache: unknown = JSON.parse(readFileSync(join(home, "models_cache.json"), "utf8"))
-    if (!isRecord(cache) || !Array.isArray(cache.models)) return [configured]
-    return [
-      configured,
-      ...cache.models.flatMap((model: unknown) =>
-        isRecord(model) && model.visibility === "list" && typeof model.slug === "string"
-          ? [{ id: model.slug, label: String(model.display_name ?? model.slug) }]
-          : []
-      )
-    ]
+    await connection.initialize()
+    const result = await connection.call("model/list", {})
+    const models = (Array.isArray(result.data) ? result.data : [])
+      .filter(isRecord)
+      .filter((m) => m.hidden !== true)
+      .map(parseModel)
+    return [configured, ...models]
   } catch {
     return [configured]
+  } finally {
+    clearTimeout(timeout)
+    await connection.stop()
   }
 }
 
-export const codexProvider = (available: boolean): Provider => ({
-  info: { id: "codex", name: "Codex", available, models: readCodexModels() },
+export const codexProvider = (available: boolean, models: ReadonlyArray<ModelInfo>): Provider => ({
+  info: { id: "codex", name: "Codex", available, models },
   run,
   commands
 })

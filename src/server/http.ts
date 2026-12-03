@@ -1,6 +1,7 @@
 import { Effect, Layer, Schema, Stream } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import {
+  CreateProjectBody,
   CreateThreadBody,
   DecisionBody,
   ProviderId,
@@ -78,10 +79,56 @@ const listCommands = respond(Effect.gen(function*() {
   return yield* chat.commands(provider, query.get("cwd") ?? "")
 }))
 
+const queryParams = Effect.map(
+  HttpServerRequest.HttpServerRequest,
+  (request) => new URL(request.url, "http://localhost").searchParams
+)
+
+const folders = respond(Effect.gen(function*() {
+  const chat = yield* Chat
+  const query = yield* queryParams
+  return yield* chat.folders(query.get("path") ?? "", query.get("hidden") === "1")
+}))
+
+const listIssues = respond(Effect.gen(function*() {
+  const chat = yield* Chat
+  return yield* chat.issues((yield* queryParams).get("cwd") ?? "")
+}))
+
+/** PDF rendition of an office document, for the preview. */
+const preview = Effect.gen(function*() {
+  const chat = yield* Chat
+  const params = yield* HttpRouter.params
+  const path = yield* chat.preview(params.id ?? "", params.attachmentId ?? "")
+  return yield* HttpServerResponse.file(path, {
+    contentType: "application/pdf",
+    headers: { "x-content-type-options": "nosniff" }
+  })
+}).pipe(Effect.catch(() => Effect.succeed(HttpServerResponse.text("Náhled není k dispozici", { status: 404 }))))
+
 export const apiRoutes = (token: string) => Layer.mergeAll(
   HttpRouter.add("GET", "/api/login", login(token)),
   HttpRouter.add("GET", "/api/ping", HttpServerResponse.text("ok")),
   HttpRouter.add("GET", "/api/commands", listCommands),
+  HttpRouter.add("GET", "/api/folders", folders),
+  HttpRouter.add("GET", "/api/issues", listIssues),
+  HttpRouter.add("GET", "/api/threads/:id/attachments/:attachmentId/preview", preview),
+  HttpRouter.add(
+    "POST",
+    "/api/projects",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      return yield* chat.createProject((yield* body(CreateProjectBody)).path)
+    }))
+  ),
+  HttpRouter.add(
+    "DELETE",
+    "/api/projects/:id",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      yield* chat.removeProject(yield* threadId)
+    }))
+  ),
   HttpRouter.add("GET", "/api/threads/:id/attachments/:attachmentId", download),
   HttpRouter.add(
     "POST",
@@ -107,8 +154,8 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
     "/api/threads",
     respond(Effect.gen(function*() {
       const chat = yield* Chat
-      const { model, provider } = yield* body(CreateThreadBody)
-      return yield* chat.createThread(provider, model)
+      const { model, projectId, provider } = yield* body(CreateThreadBody)
+      return yield* chat.createThread(projectId, provider, model)
     }))
   ),
   HttpRouter.add(
@@ -132,8 +179,8 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
     "/api/threads/:id/messages",
     respond(Effect.gen(function*() {
       const chat = yield* Chat
-      const { attachments, text } = yield* body(SendMessageBody)
-      yield* chat.send(yield* threadId, text, attachments ?? [])
+      const { attachments, issues, text } = yield* body(SendMessageBody)
+      yield* chat.send(yield* threadId, text, attachments ?? [], issues ?? [])
     }))
   ),
   HttpRouter.add(

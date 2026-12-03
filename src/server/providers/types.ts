@@ -30,6 +30,7 @@ export type ApprovalRequest = Omit<Approval, "id"> & {
 
 export interface TurnRequest {
   readonly model: string
+  readonly effort: string | undefined
   readonly prompt: string
   /** Files attached to this message, already saved to disk. */
   readonly files: ReadonlyArray<StoredFile>
