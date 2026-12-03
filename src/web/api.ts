@@ -1,4 +1,4 @@
-import type { ProviderId, Settings, Thread, UpdateThreadBody } from "../shared/schema.ts"
+import type { Decision, ProviderId, Settings, Thread, UpdateThreadBody } from "../shared/schema.ts"
 
 const request = async <A>(method: string, url: string, body: unknown = {}): Promise<A> => {
   const response = await fetch(url, {
@@ -18,5 +18,7 @@ export const api = {
   deleteThread: (id: string) => request("DELETE", `/api/threads/${id}`),
   send: (id: string, text: string) => request("POST", `/api/threads/${id}/messages`, { text }),
   interrupt: (id: string) => request("POST", `/api/threads/${id}/interrupt`),
+  decide: (threadId: string, approvalId: string, decision: Decision) =>
+    request("POST", `/api/threads/${threadId}/approvals/${approvalId}`, decision),
   saveSettings: (settings: Settings) => request("PUT", "/api/settings", settings)
 }

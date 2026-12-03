@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import type { ProviderInfo, Settings } from "../shared/schema.ts"
 import { ModelPicker } from "./ModelPicker.tsx"
+import { ModeSelect } from "./ModeSelect.tsx"
 
 interface Props {
   readonly settings: Settings
@@ -38,7 +39,22 @@ export function SettingsDialog({ settings, providers, onSave, onClose }: Props) 
           />
         </fieldset>
         <label>
-          Systémový prompt
+          Výchozí pracovní složka
+          <input
+            value={draft.defaultCwd}
+            onChange={(event) => setDraft({ ...draft, defaultCwd: event.target.value })}
+          />
+        </label>
+        <label>
+          Výchozí oprávnění
+          <ModeSelect
+            provider={draft.defaultProvider}
+            mode={draft.defaultMode}
+            onChange={(defaultMode) => setDraft({ ...draft, defaultMode })}
+          />
+        </label>
+        <label>
+          Vlastní instrukce (přidají se k systémovému promptu CLI)
           <textarea
             rows={4}
             value={draft.systemPrompt}

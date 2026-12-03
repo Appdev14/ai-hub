@@ -4,12 +4,14 @@ import { isRunning } from "./state.ts"
 interface Props {
   readonly threads: ReadonlyArray<Thread>
   readonly selectedId: string | undefined
+  /** Threads where the agent is blocked on the user. */
+  readonly needsAttention: ReadonlySet<string>
   readonly onSelect: (id: string) => void
   readonly onNew: () => void
   readonly onSettings: () => void
 }
 
-export function Sidebar({ threads, selectedId, onSelect, onNew, onSettings }: Props) {
+export function Sidebar({ threads, needsAttention, selectedId, onSelect, onNew, onSettings }: Props) {
   const sorted = threads.toSorted((a, b) => b.updatedAt - a.updatedAt)
   const group = (status: Thread["status"], label: string) => {
     const items = sorted.filter((t) => t.status === status)
@@ -31,6 +33,7 @@ export function Sidebar({ threads, selectedId, onSelect, onNew, onSettings }: Pr
                 <span className="thread-meta">
                   {isRunning(thread) && <span className="pulse" aria-label="odpovídá" />}
                   {thread.provider} · {thread.model}
+                  {needsAttention.has(thread.id) && <span className="attention">čeká na tebe</span>}
                 </span>
               </button>
             </li>

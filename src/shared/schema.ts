@@ -13,6 +13,31 @@ export type Usage = typeof Usage.Type
 export const MessageStatus = Schema.Literals(["streaming", "done", "interrupted", "error"])
 export type MessageStatus = typeof MessageStatus.Type
 
+/**
+ * - plan: look only
+ * - ask: ask before commands and edits
+ * - auto-edit: edit files freely, ask for the rest
+ * - full: never ask, no sandbox
+ */
+export const PermissionMode = Schema.Literals(["plan", "ask", "auto-edit", "full"])
+export type PermissionMode = typeof PermissionMode.Type
+
+export const TextPart = Schema.Struct({ type: Schema.Literal("text"), text: Schema.String })
+
+export const ToolPart = Schema.Struct({
+  type: Schema.Literal("tool"),
+  id: Schema.String,
+  name: Schema.String,
+  summary: Schema.String,
+  status: Schema.Literals(["running", "done", "error", "denied", "interrupted"]),
+  detail: Schema.optionalKey(Schema.String),
+  output: Schema.optionalKey(Schema.String)
+})
+export type ToolPart = typeof ToolPart.Type
+
+export const Part = Schema.Union([TextPart, ToolPart])
+export type Part = typeof Part.Type
+
 export const Message = Schema.Struct({
   id: Schema.String,
   role: Schema.Literals(["user", "assistant"]),
@@ -23,6 +48,8 @@ export const Message = Schema.Struct({
   model: Schema.optionalKey(Schema.String),
   durationMs: Schema.optionalKey(Schema.Number),
   usage: Schema.optionalKey(Usage),
+  /** Answer as an ordered mix of text and tool calls. `text` holds the text alone. */
+  parts: Schema.optionalKey(Schema.Array(Part)),
   error: Schema.optionalKey(Schema.String)
 })
 export type Message = typeof Message.Type
@@ -31,8 +58,8 @@ export type Message = typeof Message.Type
 export const SessionRef = Schema.Struct({
   provider: ProviderId,
   id: Schema.String,
-  /** Cumulative usage reported by the CLI so far (Codex reports totals, not per turn). */
-  totals: Schema.optionalKey(Usage)
+  /** CLI sessions belong to the folder they were started in. */
+  cwd: Schema.optionalKey(Schema.String)
 })
 export type SessionRef = typeof SessionRef.Type
 
@@ -42,6 +69,8 @@ export const Thread = Schema.Struct({
   status: Schema.Literals(["open", "closed"]),
   provider: ProviderId,
   model: Schema.String,
+  cwd: Schema.String,
+  mode: PermissionMode,
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
   messages: Schema.Array(Message),
@@ -52,15 +81,29 @@ export type Thread = typeof Thread.Type
 export const Settings = Schema.Struct({
   defaultProvider: ProviderId,
   defaultModel: Schema.String,
+  defaultCwd: Schema.String,
+  defaultMode: PermissionMode,
+  /** Appended to the CLI's own system prompt. */
   systemPrompt: Schema.String,
   sendKey: Schema.Literals(["enter", "mod-enter"]),
   theme: Schema.Literals(["system", "dark", "light"])
 })
 export type Settings = typeof Settings.Type
 
+/** What is on disk. Fields added after the first version are optional here. */
 export const AppData = Schema.Struct({
-  threads: Schema.Array(Thread),
-  settings: Settings
+  threads: Schema.Array(
+    Schema.Struct({
+      ...Thread.fields,
+      cwd: Schema.optionalKey(Schema.String),
+      mode: Schema.optionalKey(PermissionMode)
+    })
+  ),
+  settings: Schema.Struct({
+    ...Settings.fields,
+    defaultCwd: Schema.optionalKey(Schema.String),
+    defaultMode: Schema.optionalKey(PermissionMode)
+  })
 })
 export type AppData = typeof AppData.Type
 
@@ -78,12 +121,39 @@ export interface ProviderInfo {
 
 export type Activity = "waiting" | "thinking" | "writing" | "working"
 
+export interface Question {
+  readonly id: string
+  readonly question: string
+  readonly multiSelect: boolean
+  readonly options: ReadonlyArray<{ readonly label: string; readonly description: string }>
+}
+
+/** Something the agent is waiting on the user for. Never persisted. */
+export interface Approval {
+  readonly id: string
+  readonly title: string
+  readonly detail: string
+  /** Whether "allow for this chat" makes sense. */
+  readonly canRemember: boolean
+  /** Present when the agent asks questions instead of permission. */
+  readonly questions?: ReadonlyArray<Question>
+}
+
 export type ServerEvent =
   | {
       readonly type: "snapshot"
       readonly threads: ReadonlyArray<Thread>
       readonly settings: Settings
       readonly providers: ReadonlyArray<ProviderInfo>
+      readonly approvals: Readonly<Record<string, ReadonlyArray<Approval>>>
+    }
+  | { readonly type: "approvals"; readonly threadId: string; readonly approvals: ReadonlyArray<Approval> }
+  | {
+      readonly type: "part"
+      readonly threadId: string
+      readonly messageId: string
+      readonly index: number
+      readonly part: Part
     }
   | { readonly type: "thread"; readonly thread: Thread }
   /** `offset` is the text length before the delta, so applying it twice is harmless. */
@@ -91,6 +161,7 @@ export type ServerEvent =
       readonly type: "delta"
       readonly threadId: string
       readonly messageId: string
+      readonly index: number
       readonly offset: number
       readonly text: string
     }
@@ -103,9 +174,17 @@ export const CreateThreadBody = Schema.Struct({
   model: Schema.String
 })
 
+export const DecisionBody = Schema.Struct({
+  behavior: Schema.Literals(["allow", "allow-always", "deny"]),
+  answers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String))
+})
+export type Decision = typeof DecisionBody.Type
+
 export const UpdateThreadBody = Schema.Struct({
   provider: Schema.optionalKey(ProviderId),
   model: Schema.optionalKey(Schema.String),
+  cwd: Schema.optionalKey(Schema.String),
+  mode: Schema.optionalKey(PermissionMode),
   status: Schema.optionalKey(Schema.Literals(["open", "closed"]))
 })
 export type UpdateThreadBody = typeof UpdateThreadBody.Type

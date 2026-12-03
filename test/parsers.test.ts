@@ -1,13 +1,14 @@
+import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
-import { rejectReason } from "../src/server/guard.ts"
+import { reject } from "../src/server/guard.ts"
 import { buildPrompt } from "../src/server/prompt.ts"
-import { parseClaudeLine } from "../src/server/providers/claude.ts"
-import { parseCodexLine } from "../src/server/providers/codex.ts"
-import { recover } from "../src/server/store.ts"
+import { claudeMapper } from "../src/server/providers/claude.ts"
+import { answerServerRequest, codexTool } from "../src/server/providers/codex.ts"
+import type { ApprovalRequest, TurnRequest } from "../src/server/providers/types.ts"
+import { answerBuilder } from "../src/server/turn.ts"
+import { migrate, recover } from "../src/server/store.ts"
 import { initialState, reducer } from "../src/web/state.ts"
-import type { Thread } from "../src/shared/schema.ts"
-
-const line = (value: unknown) => JSON.stringify(value)
+import { AppData, type Thread } from "../src/shared/schema.ts"
 
 const thread: Thread = {
   id: "t",
@@ -15,61 +16,115 @@ const thread: Thread = {
   status: "open",
   provider: "demo",
   model: "demo-fast",
+  cwd: "/tmp",
+  mode: "ask",
   createdAt: 0,
   updatedAt: 0,
   session: { provider: "demo", id: "s" },
-  messages: [{ id: "m", role: "assistant", text: "ah", createdAt: 0, status: "streaming" }]
+  messages: [
+    { id: "m", role: "assistant", text: "ah", parts: [{ type: "text", text: "ah" }], createdAt: 0, status: "streaming" }
+  ]
 }
 
-describe("claude parser", () => {
-  it("reads text deltas and ignores noise", () => {
-    const delta = { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "po" } } }
-    expect(parseClaudeLine(line(delta))).toEqual([{ type: "delta", text: "po" }])
-    expect(parseClaudeLine("not json")).toEqual([])
+const turn = (asked: Array<ApprovalRequest>, behavior: "allow" | "deny"): TurnRequest => ({
+  model: "default",
+  prompt: "",
+  instructions: "",
+  resume: undefined,
+  cwd: "/tmp",
+  mode: "ask",
+  signal: new AbortController().signal,
+  emit: () => {},
+  ask: async (request) => {
+    asked.push(request)
+    return { behavior }
+  }
+})
+
+const stream = (event: unknown) => ({ type: "stream_event", parent_tool_use_id: null, event })
+
+describe("claude mapper", () => {
+  it("sums usage over tool rounds until the result replaces it", () => {
+    const map = claudeMapper()
+    const start = (id: string) => stream({ type: "message_start", message: { id, usage: { input_tokens: 10 } } })
+    map(start("a"))
+    map(stream({ type: "message_delta", usage: { output_tokens: 3 } }))
+    expect(map(start("b"))).toEqual([{ type: "usage", usage: { input: 20, cached: 0, output: 3 } }])
   })
 
-  it("counts cached tokens as input", () => {
-    const result = {
-      type: "result",
-      is_error: false,
-      usage: { input_tokens: 2, cache_creation_input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 4 }
-    }
-    expect(parseClaudeLine(line(result))).toEqual([
-      { type: "usage", usage: { input: 17, cached: 5, output: 4 } },
-      { type: "completed" }
-    ])
+  it("reports tool calls and their results", () => {
+    const map = claudeMapper()
+    const use = { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls -la" } }
+    expect(map({ type: "assistant", message: { content: [use] } })[0]).toMatchObject({
+      type: "tool",
+      tool: { id: "t1", name: "Bash", summary: "ls -la", status: "running" }
+    })
+    const result = { type: "tool_result", tool_use_id: "t1", content: "total 0", is_error: false }
+    expect(map({ type: "user", message: { content: [result] } })[0]).toMatchObject({
+      tool: { id: "t1", status: "done", output: "total 0" }
+    })
   })
 })
 
-describe("codex parser", () => {
-  it("turns cumulative usage into per-turn usage", () => {
-    const parse = parseCodexLine({ input: 100, cached: 50, output: 10 })
-    const events = parse(line({ type: "turn.completed", usage: { input_tokens: 130, cached_input_tokens: 60, output_tokens: 14 } }))
-    expect(events[0]).toMatchObject({ type: "usage", usage: { input: 30, cached: 10, output: 4 } })
+describe("codex adapter", () => {
+  it("maps a failed command to an error tool", () => {
+    const item = { type: "commandExecution", id: "c", command: "false", exitCode: 1, status: "completed" }
+    expect(codexTool(item, true)).toMatchObject({ tool: { name: "Příkaz", status: "error" } })
   })
 
-  it("separates multiple agent messages and skips warning items", () => {
-    const parse = parseCodexLine(undefined)
-    const message = (text: string) => line({ type: "item.completed", item: { type: "agent_message", text } })
-    expect(parse(message("a"))).toEqual([{ type: "delta", text: "a" }])
-    expect(parse(message("b"))).toEqual([{ type: "delta", text: "\n\nb" }])
-    expect(parse(line({ type: "item.completed", item: { type: "error", message: "warn" } }))).toEqual([])
+  it("asks the user before approving a command", async () => {
+    const asked: Array<ApprovalRequest> = []
+    const params = { command: "rm x", cwd: "/tmp" }
+    const method = "item/commandExecution/requestApproval"
+    expect(await answerServerRequest(method, params, turn(asked, "deny"), new Map())).toEqual({ decision: "decline" })
+    expect(await answerServerRequest(method, params, turn(asked, "allow"), new Map())).toEqual({ decision: "accept" })
+    expect(asked[0]?.rememberKey).toBe("cmd:rm x")
+  })
+
+  it("grants nothing when extra permissions are denied", async () => {
+    const params = { permissions: { network: { enabled: true }, fileSystem: null } }
+    const result = await answerServerRequest("item/permissions/requestApproval", params, turn([], "deny"), new Map())
+    expect(result).toEqual({ permissions: {}, scope: "turn" })
   })
 })
 
-const post = (headers: Record<string, string>) =>
-  rejectReason({ method: "POST", headers: { host: "127.0.0.1:4317", "content-type": "application/json", ...headers } })
+describe("answer parts", () => {
+  it("keeps text and tools in order and a refusal sticky", () => {
+    const answer = answerBuilder()
+    answer.delta("a", "Podívám se.")
+    answer.tool({ id: "t", name: "Bash", status: "running" })
+    answer.tool({ id: "t", status: "denied" })
+    answer.tool({ id: "t", status: "error" })
+    answer.delta("b", "Nešlo to.")
+    const { parts, text } = answer.snapshot()
+    expect(parts?.map((p) => p.type)).toEqual(["text", "tool", "text"])
+    expect(parts?.[1]).toMatchObject({ status: "denied", name: "Bash" })
+    expect(text).toBe("Podívám se.\n\nNešlo to.")
+  })
+})
+
+const request = (headers: Record<string, string>, url = "/api/threads", method = "POST") =>
+  reject(
+    {
+      method,
+      url,
+      headers: { host: "127.0.0.1:4317", "content-type": "application/json", cookie: "aihub_token=secret", ...headers }
+    },
+    "secret"
+  )?.status
 
 describe("guard", () => {
-  it("accepts same-origin JSON requests", () => {
-    expect(post({ origin: "http://127.0.0.1:4317" })).toBeUndefined()
+  it("accepts same-origin JSON requests with the token", () => {
+    expect(request({ origin: "http://127.0.0.1:4317" })).toBeUndefined()
   })
 
-  it("rejects foreign origins, rebound hosts and form posts", () => {
-    expect(post({ origin: "http://evil.example" })).toBeDefined()
-    expect(post({ origin: "http://localhost:3000" })).toBeDefined()
-    expect(post({ host: "evil.example" })).toBeDefined()
-    expect(post({ "content-type": "text/plain" })).toBeDefined()
+  it("rejects foreign origins, rebound hosts, form posts and missing tokens", () => {
+    expect(request({ origin: "http://evil.example" })).toBe(403)
+    expect(request({ host: "evil.example" })).toBe(403)
+    expect(request({ "content-type": "text/plain" })).toBe(403)
+    expect(request({ cookie: "aihub_token=wrong!" })).toBe(401)
+    expect(request({ cookie: "" }, "/api/events", "GET")).toBe(401)
+    expect(request({ cookie: "" }, "/", "GET")).toBeUndefined()
   })
 })
 
@@ -89,8 +144,36 @@ describe("history", () => {
 
   it("applies a repeated delta only once", () => {
     const start = reducer(initialState, { type: "thread", thread })
-    const delta = { type: "delta", threadId: "t", messageId: "m", offset: 2, text: "oj" } as const
+    const delta = { type: "delta", threadId: "t", messageId: "m", index: 0, offset: 2, text: "oj" } as const
     const twice = reducer(reducer(start, delta), delta)
-    expect(twice.threads.t?.messages[0]?.text).toBe("ahoj")
+    expect(twice.threads.t?.messages[0]?.parts?.[0]).toEqual({ type: "text", text: "ahoj" })
+  })
+})
+
+describe("data from the chat-only version", () => {
+  it("loads old threads and drops the old default system prompt", () => {
+    const old = {
+      threads: [{
+        id: "t",
+        title: "x",
+        status: "open",
+        provider: "claude",
+        model: "sonnet",
+        createdAt: 0,
+        updatedAt: 0,
+        session: { provider: "claude", id: "s", totals: { input: 1, cached: 0, output: 1 } },
+        messages: [{ id: "m", role: "assistant", text: "ahoj", createdAt: 0, status: "done" }]
+      }],
+      settings: {
+        defaultProvider: "claude",
+        defaultModel: "sonnet",
+        systemPrompt: "You are a helpful assistant in a chat application. Answer in the user's language.",
+        sendKey: "enter",
+        theme: "dark"
+      }
+    }
+    const { settings, threads } = migrate(Schema.decodeUnknownSync(AppData)(old))
+    expect(settings).toMatchObject({ systemPrompt: "", defaultMode: "ask", theme: "dark" })
+    expect(threads[0]).toMatchObject({ mode: "ask", cwd: settings.defaultCwd })
   })
 })

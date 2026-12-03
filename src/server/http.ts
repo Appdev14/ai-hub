@@ -1,8 +1,8 @@
 import { Effect, Layer, Stream } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
-import { CreateThreadBody, SendMessageBody, Settings, UpdateThreadBody } from "../shared/schema.ts"
+import { CreateThreadBody, DecisionBody, SendMessageBody, Settings, UpdateThreadBody } from "../shared/schema.ts"
 import { Chat, ChatError } from "./chat.ts"
-import { rejectReason } from "./guard.ts"
+import { COOKIE, reject, sameToken } from "./guard.ts"
 
 const body = HttpServerRequest.schemaBodyJson
 
@@ -32,7 +32,33 @@ const events = Effect.gen(function*() {
   )
 })
 
-export const ApiRoutes = Layer.mergeAll(
+/** Trades the token from the printed link for a cookie. */
+const login = (token: string) =>
+  Effect.gen(function*() {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const given = new URL(request.url, "http://localhost").searchParams.get("token") ?? ""
+    if (!sameToken(given, token)) return HttpServerResponse.text("Neplatný token", { status: 401 })
+    return HttpServerResponse.empty({
+      status: 303,
+      headers: {
+        location: "/",
+        "set-cookie": `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`
+      }
+    })
+  })
+
+export const apiRoutes = (token: string) => Layer.mergeAll(
+  HttpRouter.add("GET", "/api/login", login(token)),
+  HttpRouter.add("GET", "/api/ping", HttpServerResponse.text("ok")),
+  HttpRouter.add(
+    "POST",
+    "/api/threads/:id/approvals/:approvalId",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      const params = yield* HttpRouter.params
+      yield* chat.decide(params.id ?? "", params.approvalId ?? "", yield* body(DecisionBody))
+    }))
+  ),
   HttpRouter.add("GET", "/api/events", events),
   HttpRouter.add(
     "POST",
@@ -86,10 +112,10 @@ export const ApiRoutes = Layer.mergeAll(
   )
 )
 
-export const guard = <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
+export const guard = (token: string) => <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
   Effect.gen(function*() {
     const request = yield* HttpServerRequest.HttpServerRequest
-    const reason = rejectReason(request)
-    if (reason) return HttpServerResponse.text(reason, { status: 403 })
+    const rejection = reject(request, token)
+    if (rejection) return HttpServerResponse.text(rejection.reason, { status: rejection.status })
     return yield* app
   })

@@ -1,29 +1,37 @@
-import { Data, type Stream } from "effect"
-import type { ChildProcessSpawner } from "effect/process"
-import type { ProviderInfo, SessionRef, Usage } from "../../shared/schema.ts"
-
-export interface TurnRequest {
-  readonly model: string
-  readonly prompt: string
-  readonly systemPrompt: string
-  readonly resume: SessionRef | undefined
-  readonly workdir: string
-}
+import type { Approval, Decision, PermissionMode, ProviderInfo, ToolPart, Usage } from "../../shared/schema.ts"
 
 export type ProviderEvent =
   | { readonly type: "session"; readonly id: string }
   | { readonly type: "activity"; readonly activity: "thinking" | "writing" | "working" }
-  | { readonly type: "delta"; readonly text: string }
-  | { readonly type: "usage"; readonly usage: Usage; readonly totals?: Usage }
+  /** Text deltas with the same `block` belong to one paragraph of the answer. */
+  | { readonly type: "delta"; readonly block: string; readonly text: string }
+  /** Creates or updates the tool call with this id; omitted fields are kept. */
+  | { readonly type: "tool"; readonly tool: Pick<ToolPart, "id"> & Partial<ToolPart> }
+  | { readonly type: "usage"; readonly usage: Usage }
   | { readonly type: "error"; readonly message: string }
-  /** The CLI reported a finished turn. A stream without it did not complete. */
+  /** The CLI reported a finished turn. A run without it did not complete. */
   | { readonly type: "completed" }
 
-export class ProviderError extends Data.TaggedError("ProviderError")<{ readonly message: string }> {}
+export type ApprovalRequest = Omit<Approval, "id"> & {
+  /** Identical keys are auto-allowed after "allow for this chat". */
+  readonly rememberKey?: string
+}
+
+export interface TurnRequest {
+  readonly model: string
+  readonly prompt: string
+  /** Extra instructions on top of the CLI's own system prompt. */
+  readonly instructions: string
+  readonly resume: string | undefined
+  readonly cwd: string
+  readonly mode: PermissionMode
+  /** Aborted when the user interrupts. `run` must stop the CLI and then settle. */
+  readonly signal: AbortSignal
+  readonly emit: (event: ProviderEvent) => void
+  readonly ask: (request: ApprovalRequest) => Promise<Decision>
+}
 
 export interface Provider {
   readonly info: ProviderInfo
-  readonly run: (
-    request: TurnRequest
-  ) => Stream.Stream<ProviderEvent, ProviderError, ChildProcessSpawner.ChildProcessSpawner>
+  readonly run: (request: TurnRequest) => Promise<void>
 }

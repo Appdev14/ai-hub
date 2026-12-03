@@ -1,12 +1,26 @@
+import { homedir } from "node:os"
 import { Context, Effect, FileSystem, Layer, Path, Schema, Semaphore } from "effect"
 import { AppData, type Settings, type Thread } from "../shared/schema.ts"
 
 export const defaultSettings: Settings = {
   defaultProvider: "claude",
-  defaultModel: "sonnet",
-  systemPrompt: "You are a helpful assistant in a chat application. Answer in the user's language.",
+  defaultModel: "default",
+  defaultCwd: homedir(),
+  defaultMode: "ask",
+  systemPrompt: "",
   sendKey: "enter",
   theme: "system"
+}
+
+/** The chat-only first version stored this as its whole system prompt. */
+const OLD_SYSTEM_PROMPT = "You are a helpful assistant in a chat application. Answer in the user's language."
+
+export const migrate = (data: AppData): { threads: ReadonlyArray<Thread>; settings: Settings } => {
+  const settings: Settings = { ...defaultSettings, ...data.settings }
+  return {
+    threads: data.threads.map((t) => ({ ...t, cwd: t.cwd ?? settings.defaultCwd, mode: t.mode ?? "ask" })),
+    settings: settings.systemPrompt === OLD_SYSTEM_PROMPT ? { ...settings, systemPrompt: "" } : settings
+  }
 }
 
 /** A message still "streaming" on load means the server died mid-answer. */
@@ -15,12 +29,25 @@ export const recover = (thread: Thread): Thread => {
   const { session: _session, ...rest } = thread
   return {
     ...rest,
-    messages: thread.messages.map((m) => m.status === "streaming" ? { ...m, status: "interrupted" } : m)
+    messages: thread.messages.map((m) =>
+      m.status === "streaming"
+        ? {
+          ...m,
+          status: "interrupted",
+          ...(m.parts
+            ? {
+              parts: m.parts.map((p) =>
+                p.type === "tool" && p.status === "running" ? { ...p, status: "interrupted" as const } : p
+              )
+            }
+            : {})
+        }
+        : m
+    )
   }
 }
 
 export class Store extends Context.Service<Store, {
-  readonly workdir: string
   readonly threads: () => ReadonlyArray<Thread>
   readonly thread: (id: string) => Thread | undefined
   readonly putThread: (thread: Thread) => void
@@ -37,8 +64,7 @@ export const StoreLive = (dataDir: string) =>
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
       const file = path.join(dataDir, "data.json")
-      const workdir = path.join(dataDir, "workspace")
-      yield* fs.makeDirectory(workdir, { recursive: true, mode: 0o700 })
+      yield* fs.makeDirectory(dataDir, { recursive: true, mode: 0o700 })
 
       let initial: AppData = { threads: [], settings: defaultSettings }
       if (yield* fs.exists(file)) {
@@ -56,8 +82,9 @@ export const StoreLive = (dataDir: string) =>
         )
       }
 
-      const threads = new Map(initial.threads.map((t) => [t.id, recover(t)]))
-      let settings = initial.settings
+      const loaded = migrate(initial)
+      const threads = new Map(loaded.threads.map((t) => [t.id, recover(t)]))
+      let settings = loaded.settings
       const lock = Semaphore.makeUnsafe(1)
 
       const save = lock.withPermit(
@@ -73,7 +100,6 @@ export const StoreLive = (dataDir: string) =>
       )
 
       return {
-        workdir,
         threads: () => [...threads.values()],
         thread: (id) => threads.get(id),
         putThread: (thread) => void threads.set(thread.id, thread),

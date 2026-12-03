@@ -1,5 +1,6 @@
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { Context, Effect, Layer } from "effect"
-import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import type { ProviderId } from "../../shared/schema.ts"
 import { claudeProvider } from "./claude.ts"
 import { codexProvider } from "./codex.ts"
@@ -10,15 +11,11 @@ export class Providers extends Context.Service<Providers, Readonly<Record<Provid
   "ai-hub/Providers"
 ) {}
 
+const exec = promisify(execFile)
+
 const isInstalled = (command: string) =>
-  Effect.gen(function*() {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
-    const code = yield* spawner.exitCode(
-      ChildProcess.make(command, ["--version"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
-    )
-    return code === 0
-  }).pipe(
-    Effect.timeout("10 seconds"),
+  Effect.tryPromise(() => exec(command, ["--version"], { timeout: 10_000 })).pipe(
+    Effect.as(true),
     Effect.orElseSucceed(() => false)
   )
 

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { Thread } from "../shared/schema.ts"
 import { api } from "./api.ts"
+import { Approvals } from "./Approvals.tsx"
 import { Composer } from "./Composer.tsx"
 import { formatTokens, sumUsage } from "./format.ts"
 import { Messages } from "./Messages.tsx"
 import { ModelPicker } from "./ModelPicker.tsx"
+import { ModeSelect } from "./ModeSelect.tsx"
 import { SettingsDialog } from "./SettingsDialog.tsx"
 import { Sidebar } from "./Sidebar.tsx"
 import { isRunning, useServerState } from "./state.ts"
@@ -23,6 +25,8 @@ export function App() {
   const { settings, providers } = state
   const thread: Thread | undefined = selectedId ? state.threads[selectedId] : undefined
   const running = thread ? isRunning(thread) : false
+  const approvals = (thread && state.approvals[thread.id]) || []
+  const needsAttention = new Set(Object.entries(state.approvals).flatMap(([id, list]) => list.length > 0 ? [id] : []))
 
   const report = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause))
@@ -125,6 +129,10 @@ export function App() {
     else root.dataset.theme = settings.theme
   }, [settings])
 
+  if (state.unauthorized) {
+    return <p className="loading">Chybí přístup. Otevři odkaz s tokenem, který server vypsal v terminálu.</p>
+  }
+
   if (!state.loaded || !settings) {
     return <p className="loading">Připojuji se k serveru…</p>
   }
@@ -136,6 +144,7 @@ export function App() {
       <Sidebar
         threads={Object.values(state.threads)}
         selectedId={thread?.id}
+        needsAttention={needsAttention}
         onSelect={select}
         onNew={newThread}
         onSettings={() => setSettingsOpen(true)}
@@ -187,12 +196,49 @@ export function App() {
                 Smazat
               </button>
             </header>
+            <div className="agentbar">
+              <label>
+                Složka
+                <input
+                  key={`${thread.id}:${thread.cwd}`}
+                  aria-label="Pracovní složka"
+                  defaultValue={thread.cwd}
+                  disabled={running || thread.status === "closed"}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") event.currentTarget.blur()
+                  }}
+                  onBlur={(event) => {
+                    const field = event.currentTarget
+                    const cwd = field.value.trim()
+                    if (cwd === thread.cwd) return
+                    api.updateThread(thread.id, { cwd }).catch((cause: unknown) => {
+                      field.value = thread.cwd
+                      report(cause)
+                    })
+                  }}
+                />
+              </label>
+              <label>
+                Oprávnění
+                <ModeSelect
+                  provider={thread.provider}
+                  mode={thread.mode}
+                  disabled={running || thread.status === "closed"}
+                  onChange={(mode) => api.updateThread(thread.id, { mode }).catch(report)}
+                />
+              </label>
+            </div>
             <Messages
               key={thread.id}
               messages={thread.messages}
               activity={state.activity[thread.id]}
+              blocked={approvals.length > 0}
               queued={queued[thread.id]}
               onCancelQueued={() => unqueue(thread.id)}
+            />
+            <Approvals
+              approvals={approvals}
+              onDecide={(id, decision) => api.decide(thread.id, id, decision).catch(report)}
             />
             {thread.status === "open" ? (
               <Composer

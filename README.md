@@ -1,47 +1,55 @@
 # ai-hub
 
-Prototyp lokálního chatu nad AI CLI (Claude Code, Codex) na jednom místě. TypeScript, Effect 4, React, Oxlint.
+Lokální webové rozhraní pro **Claude Code** a **Codex** na jednom místě. Obě CLI běží jako plnohodnotní agenti: spouštějí příkazy, čtou a upravují soubory, používají tvoje nastavení, MCP servery, `CLAUDE.md` / `AGENTS.md` a přihlášení. TypeScript, Effect 4, React, Oxlint.
 
 ## Spuštění
 
-Potřebuje Node 22.12+ a aspoň jedno přihlášené CLI (`claude` nebo `codex`). API klíče se nezadávají, používá se přihlášení CLI. Bez nich jde appku vyzkoušet s providerem **Demo**.
+Potřebuje Node 22.12+ a přihlášené `claude` nebo `codex`. Bez nich jde UI vyzkoušet s providerem **Demo** (zpráva `/tool` ukáže schvalování).
 
 ```sh
 npm install
-npm start          # build UI + server na http://127.0.0.1:4317
+npm start
 ```
 
-Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web` (http://127.0.0.1:5173).
+Server vypíše odkaz s tokenem (`http://127.0.0.1:4317/api/login?token=…`). Otevři ho jednou, prohlížeč si token zapamatuje.
 
-Kontrola: `npm run check` (typecheck, Oxlint, testy, build).
+Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web`. Kontrola: `npm run check`.
 
 ## Co umí
 
-- Výběr AI a modelu pro každý thread, i uprostřed konverzace.
-- Průběžný výpis odpovědi, stav (čeká / přemýšlí / píše), časomíra a tokeny za odpověď i za thread.
-- Přerušení tlačítkem nebo `Esc`: proces CLI se ukončí.
-- Zpráva odeslaná během odpovědi čeká ve frontě a odejde po dokončení. Po přerušení nebo chybě se vrátí do pole.
-- Thready: **Otevřené** a **Uzavřené** (Settle / Znovu otevřít), smazání.
-- Nastavení: výchozí AI a model, systémový prompt, klávesa pro odeslání, vzhled.
+- Výběr AI a modelu pro každý thread.
+- Pracovní složka a režim oprávnění pro každý thread.
+- Žádosti o schválení příkazů a úprav, otázky od agenta, „Povolit pro tento chat“.
+- Průběžný text, volání nástrojů s výstupem, stav, časomíra a tokeny.
+- Přerušení tlačítkem nebo `Esc` ukončí CLI i běžící příkaz. Konverzace pak pokračuje v téže session.
+- Fronta zprávy během odpovědi, otevřené a uzavřené thready, nastavení.
+
+## Oprávnění
+
+| Režim | Claude Code (`permissionMode`) | Codex (schvalování / sandbox) |
+| --- | --- | --- |
+| Plánování / Jen čtení | `plan` | `never` / `read-only` |
+| Ptát se před akcí (výchozí) | `default` | `untrusted` / `workspace-write` |
+| Úpravy bez ptaní / Auto | `acceptEdits` | `on-request` / `workspace-write` |
+| Plný přístup | `bypassPermissions` | `never` / `danger-full-access` |
+
+Chování odpovídá samotným CLI. Co máš povolené ve svém nastavení Claude Code, projde bez dotazu i v režimu „Ptát se“, a bezpečné příkazy pro čtení CLI také neschvalují.
+
+„Povolit pro tento chat“ si pamatuje server (příkazy přesně, ostatní nástroje podle názvu) do restartu nebo změny režimu.
 
 ## Jak to funguje
 
-`src/server` je Effect server, který pro každý tah spustí CLI jako podproces a posílá události do prohlížeče přes SSE. `src/web` je React klient, `src/shared` společná schémata.
+Claude běží přes Claude Agent SDK nad nainstalovaným `claude`, Codex přes `codex app-server`. Na každý tah se spustí proces ve vlastní skupině, aby ho šlo celý ukončit. Události jdou do prohlížeče přes SSE.
 
-Konverzace se v CLI navazuje přes `--resume`. Po přerušení, chybě nebo přepnutí AI se začne nová session a dosavadní historie se pošle jako text.
-
-Data jsou v `~/.local/share/ai-hub/data.json` (jinam přes `AI_HUB_DATA`, port přes `PORT`).
+Data jsou v `~/.local/share/ai-hub/` (jinam přes `AI_HUB_DATA`, port přes `PORT`).
 
 ## Bezpečnost
 
-- Server poslouchá jen na `127.0.0.1` a kontroluje `Host`, `Origin` a `Content-Type`.
-- Claude běží bez nástrojů, MCP serverů a hooků.
-- Codex běží v read-only sandboxu. I tak v něm může číst soubory na disku.
-- Server nemá přihlašování. Nevystavuj ho do sítě.
+Server umí spustit na počítači cokoli. Poslouchá jen na `127.0.0.1`, vyžaduje token (soubor `token` v datové složce) a kontroluje `Host`, `Origin` a `Content-Type`. Nevystavuj ho do sítě.
 
 ## Omezení prototypu
 
-- Codex (`codex exec`) neposílá odpověď po částech, objeví se až celá zpráva.
-- U přerušené odpovědi CLI neuvedou konečný počet tokenů.
+- Slash příkazy, přílohy a obrázky v UI nejsou.
+- Příkazy spuštěné na pozadí neběží dál po skončení tahu.
 - Fronta zpráv žije jen v otevřené kartě prohlížeče.
 - Oxlint je připnutý na 1.94.0, novější binárky padají na procesorech bez AVX2.

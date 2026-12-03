@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import type { Activity, Message } from "../shared/schema.ts"
+import type { Activity, Message, Part, ToolPart } from "../shared/schema.ts"
 import { formatDuration, formatTokens } from "./format.ts"
 
 const components: Components = {
@@ -25,6 +25,39 @@ const activityLabel: Record<Activity, string> = {
   writing: "Píše"
 }
 
+const toolStatus: Record<ToolPart["status"], string> = {
+  running: "běží",
+  done: "hotovo",
+  error: "chyba",
+  denied: "odmítnuto",
+  interrupted: "přerušeno"
+}
+
+function ToolView({ tool }: { readonly tool: ToolPart }) {
+  return (
+    <details className={`tool tool-${tool.status}`}>
+      <summary>
+        <strong>{tool.name}</strong>
+        <code>{tool.summary}</code>
+        <span className="tool-status">{toolStatus[tool.status]}</span>
+      </summary>
+      {tool.detail && <pre>{tool.detail}</pre>}
+      {tool.output && <pre className="tool-output">{tool.output}</pre>}
+    </details>
+  )
+}
+
+function PartView({ part }: { readonly part: Part }) {
+  if (part.type === "tool") return <ToolView tool={part} />
+  return (
+    <div className="markdown">
+      <Markdown remarkPlugins={[remarkGfm]} components={components}>
+        {part.text}
+      </Markdown>
+    </div>
+  )
+}
+
 function LiveTimer({ since }: { readonly since: number }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
@@ -36,10 +69,12 @@ function LiveTimer({ since }: { readonly since: number }) {
 
 const MessageView = memo(function MessageView({
   message,
-  activity
+  activity,
+  blocked
 }: {
   readonly message: Message
   readonly activity: Activity | undefined
+  readonly blocked: boolean
 }) {
   if (message.role === "user") {
     return <article className="message user">{message.text}</article>
@@ -50,17 +85,17 @@ const MessageView = memo(function MessageView({
       <header>
         {message.provider} · {message.model}
       </header>
-      <div className="markdown">
-        <Markdown remarkPlugins={[remarkGfm]} components={components}>
-          {message.text}
-        </Markdown>
-      </div>
+      {/* Parts only ever get appended or replaced in place, so the index is a stable key. */}
+      {(message.parts ?? [{ type: "text" as const, text: message.text }]).map((part, index) => (
+        // oxlint-disable-next-line react/no-array-index-key
+        <PartView key={index} part={part} />
+      ))}
       {message.status === "error" && <p className="error">{message.error}</p>}
       <footer>
         {streaming ? (
           <>
             <span className="pulse" />
-            <span>{activityLabel[activity ?? "waiting"]}…</span>
+            <span>{blocked ? "Čeká na tvoje schválení" : activityLabel[activity ?? "waiting"]}…</span>
             <LiveTimer since={message.createdAt} />
           </>
         ) : (
@@ -84,11 +119,13 @@ const MessageView = memo(function MessageView({
 interface Props {
   readonly messages: ReadonlyArray<Message>
   readonly activity: Activity | undefined
+  /** The agent is waiting for a permission decision. */
+  readonly blocked: boolean
   readonly queued: string | undefined
   readonly onCancelQueued: () => void
 }
 
-export function Messages({ messages, activity, queued, onCancelQueued }: Props) {
+export function Messages({ messages, activity, blocked, queued, onCancelQueued }: Props) {
   const box = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const count = messages.length
@@ -123,6 +160,7 @@ export function Messages({ messages, activity, queued, onCancelQueued }: Props) 
             key={message.id}
             message={message}
             activity={message.status === "streaming" ? activity : undefined}
+            blocked={message.status === "streaming" && blocked}
           />
         ))}
         {queued !== undefined && (
