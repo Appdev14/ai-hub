@@ -25,8 +25,8 @@ export const migrate = (
     mode: t.mode ?? "ask"
   }))
   const projects = [...(data.projects ?? [])]
-  // Every thread must be reachable in the sidebar, so each folder in use gets a project.
-  for (const thread of threads) {
+  // Every open thread must be reachable under its folder. Closed ones live in History.
+  for (const thread of threads.filter((t) => t.status === "open")) {
     if (!projects.some((p) => p.path === thread.cwd)) {
       projects.push({ id: randomUUID(), path: thread.cwd, createdAt: thread.createdAt })
     }
@@ -71,6 +71,8 @@ export class Store extends Context.Service<Store, {
   readonly settings: () => Settings
   readonly projects: () => ReadonlyArray<Project>
   readonly putProjects: (projects: ReadonlyArray<Project>) => void
+  readonly isHidden: (sessionId: string) => boolean
+  readonly hide: (sessionId: string) => void
   readonly putSettings: (settings: Settings) => void
   readonly save: Effect.Effect<void>
 }>()("ai-hub/Store") {}
@@ -104,11 +106,12 @@ export const StoreLive = (dataDir: string) =>
       const threads = new Map(loaded.threads.map((t) => [t.id, recover(t)]))
       let settings = loaded.settings
       let projects = loaded.projects
+      const hidden = new Set(initial.hidden ?? [])
       const lock = Semaphore.makeUnsafe(1)
 
       const save = lock.withPermit(
         Effect.suspend(() => {
-          const data: AppData = { threads: [...threads.values()], settings, projects }
+          const data: AppData = { threads: [...threads.values()], settings, projects, hidden: [...hidden] }
           const temp = `${file}.tmp`
           return fs.writeFileString(temp, JSON.stringify(data), { mode: 0o600 }).pipe(
             Effect.andThen(fs.rename(temp, file))
@@ -126,6 +129,8 @@ export const StoreLive = (dataDir: string) =>
         deleteThread: (id) => void threads.delete(id),
         settings: () => settings,
         projects: () => projects,
+        isHidden: (sessionId) => hidden.has(sessionId),
+        hide: (sessionId) => void hidden.add(sessionId),
         putProjects: (next) => {
           projects = next
         },

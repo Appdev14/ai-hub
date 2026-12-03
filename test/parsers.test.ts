@@ -5,6 +5,7 @@ import { safeName } from "../src/server/attachments.ts"
 import { reject } from "../src/server/guard.ts"
 import { slashCommand } from "../src/server/providers/util.ts"
 import { parseIssues } from "../src/server/folders.ts"
+import { transcriptMessages } from "../src/server/history.ts"
 import { previewKind } from "../src/shared/files.ts"
 import { issueTrigger, matchCommands, matchIssues, mentioned, splitMentions } from "../src/web/triggers.ts"
 import { searchThreads } from "../src/web/search.ts"
@@ -265,5 +266,33 @@ describe("previews", () => {
   it("chooses a renderer by file name", () => {
     expect(["a.PNG", "a.pdf", "a.docx", "a.ts", "Makefile", "a.zip"].map(previewKind))
       .toEqual(["image", "pdf", "office", "text", "text", "none"])
+  })
+})
+
+const entry = (type: "user" | "assistant", message: unknown, at: string) =>
+  ({ type, uuid: at, session_id: "s", message, parent_tool_use_id: null, timestamp: at }) as never
+
+describe("Claude history", () => {
+  it("merges one answer, pairs tool results and drops CLI noise", () => {
+    const usage = { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3 }
+    const messages = transcriptMessages([
+      entry("user", { content: "<system-reminder>x</system-reminder>Ahoj\n\nAttached files (open them to see their content):\n- /a" }, "2026-01-01T10:00:00Z"),
+      entry("assistant", { id: "a", model: "m", usage, content: [{ type: "thinking" }] }, "2026-01-01T10:00:01Z"),
+      entry("assistant", {
+        id: "a",
+        model: "m",
+        usage,
+        content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: "ls" } }]
+      }, "2026-01-01T10:00:02Z"),
+      entry("user", { content: [{ type: "tool_result", tool_use_id: "t", content: "out" }] }, "2026-01-01T10:00:03Z"),
+      entry("user", { content: "<task-notification>done</task-notification>" }, "2026-01-01T10:00:03Z"),
+      entry("assistant", { id: "b", model: "m", usage, content: [{ type: "text", text: "Hotovo" }] }, "2026-01-01T10:00:05Z"),
+      entry("user", { content: "<command-name>/compact</command-name>" }, "2026-01-01T10:01:00Z")
+    ], 0)
+    expect(messages.map((m) => [m.role, m.text])).toEqual([["user", "Ahoj"], ["assistant", "Hotovo"], ["user", "/compact"]])
+    expect(messages[1]?.parts?.[0]).toMatchObject({ type: "tool", status: "done", output: "out" })
+    // The repeated entry of call "a" is counted once.
+    expect(messages[1]?.usage?.output).toBe(6)
+    expect(messages[1]?.durationMs).toBe(4000)
   })
 })

@@ -3,6 +3,7 @@ import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import type { Activity, Attachment, Message, Part, ToolPart } from "../shared/schema.ts"
 import { AttachmentList } from "./AttachmentList.tsx"
+import { DuchIcon } from "./DuchIcon.tsx"
 import { formatDuration, formatTokens } from "./format.ts"
 import { splitMentions } from "./triggers.ts"
 
@@ -113,7 +114,7 @@ const MessageView = memo(function MessageView({
       <footer>
         {streaming ? (
           <>
-            <span className="pulse" />
+            <DuchIcon fast={!blocked && activity === "thinking"} size={34} />
             <span>{blocked ? "Čeká na tvoje schválení" : activityLabel[activity ?? "waiting"]}…</span>
             <LiveTimer since={message.createdAt} />
           </>

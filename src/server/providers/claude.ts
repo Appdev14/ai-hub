@@ -21,7 +21,7 @@ const sdkModes: Record<PermissionMode, SdkMode> = {
   full: "bypassPermissions"
 }
 
-const toUsage = (raw: unknown): Usage => {
+export const toUsage = (raw: unknown): Usage => {
   const usage = isRecord(raw) ? raw : {}
   const cached = num(usage.cache_read_input_tokens)
   return {
@@ -46,7 +46,7 @@ export const describeTool = (name: string, input: unknown) => {
   return { summary: (main ?? "").split("\n")[0]?.slice(0, 200) ?? "", detail: truncate(detail) }
 }
 
-const resultText = (content: unknown): string => {
+export const resultText = (content: unknown): string => {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
   return content.map((block) => (isRecord(block) ? str(block.text) || `[${str(block.type)}]` : "")).join("\n")

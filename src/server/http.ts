@@ -111,6 +111,15 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
   HttpRouter.add("GET", "/api/ping", HttpServerResponse.text("ok")),
   HttpRouter.add("GET", "/api/commands", listCommands),
   HttpRouter.add("GET", "/api/folders", folders),
+  HttpRouter.add("GET", "/api/history", respond(Effect.flatMap(Chat, (chat) => chat.history()))),
+  HttpRouter.add(
+    "POST",
+    "/api/history/:id",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      return yield* chat.openHistory(yield* threadId)
+    }))
+  ),
   HttpRouter.add("GET", "/api/issues", listIssues),
   HttpRouter.add("GET", "/api/threads/:id/attachments/:attachmentId/preview", preview),
   HttpRouter.add(

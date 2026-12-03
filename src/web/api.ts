@@ -3,6 +3,7 @@ import type {
   CommandInfo,
   Decision,
   FolderListing,
+  HistorySession,
   IssueList,
   IssueRef,
   Project,
@@ -41,6 +42,8 @@ const request = async <A>(method: string, url: string, body: unknown = {}): Prom
 export const api = {
   createThread: (projectId: string, provider: ProviderId, model: string) =>
     request<Thread>("POST", "/api/threads", { projectId, provider, model }),
+  history: () => get<ReadonlyArray<HistorySession>>("/api/history", {}),
+  openHistory: (sessionId: string) => request<Thread>("POST", `/api/history/${sessionId}`, {}),
   createProject: (path: string) => request<Project>("POST", "/api/projects", { path }),
   removeProject: (id: string) => request("DELETE", `/api/projects/${id}`),
   folders: (path: string, hidden: boolean) =>

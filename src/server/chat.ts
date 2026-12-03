@@ -8,6 +8,7 @@ import {
   type Attachment,
   type CommandInfo,
   type FolderListing,
+  type HistorySession,
   type IssueList,
   type IssueRef,
   type Project,
@@ -25,6 +26,7 @@ import {
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
 import { attachmentFiles } from "./attachments.ts"
 import { listFolders, listIssues } from "./folders.ts"
+import { listHistory, readTranscript } from "./history.ts"
 import { previewPdf } from "./preview.ts"
 import { buildPrompt, titleFrom, withIssues } from "./prompt.ts"
 import { Providers } from "./providers/index.ts"
@@ -42,6 +44,8 @@ type ChatEffect<A = void> = Effect.Effect<A, ChatError>
 export class Chat extends Context.Service<Chat, {
   readonly events: Stream.Stream<ServerEvent>
   readonly createThread: (projectId: string, provider: ProviderId, model: string) => ChatEffect<Thread>
+  readonly history: () => ChatEffect<ReadonlyArray<HistorySession>>
+  readonly openHistory: (sessionId: string) => ChatEffect<Thread>
   readonly createProject: (path: string) => ChatEffect<Project>
   readonly removeProject: (id: string) => ChatEffect
   readonly folders: (path: string, hidden: boolean) => ChatEffect<FolderListing>
@@ -161,9 +165,30 @@ export const ChatLive = Layer.effect(
     const supportsEffort = (provider: ProviderId, model: string, effort: string) =>
       providers[provider].info.models.some((m) => m.id === model && m.efforts.includes(effort))
 
+    const addProject = (path: string) =>
+      Effect.gen(function*() {
+        const existing = store.projects().find((p) => p.path === path)
+        if (existing) return existing
+        const project: Project = { id: randomUUID(), path, createdAt: Date.now() }
+        store.putProjects([...store.projects(), project])
+        yield* publish({ type: "projects", projects: store.projects() })
+        return project
+      })
+
+    const linked = (sessionId: string) =>
+      store.threads().find((t) => t.session?.provider === "claude" && t.session.id === sessionId)
+
+    const claudeSessions = Effect.tryPromise({
+      try: () => listHistory(),
+      catch: (error) => new ChatError({ status: 409, message: `Historii Claude se nepodařilo načíst: ${String(error)}` })
+    })
+
     const removeThread = (id: string) =>
       Effect.gen(function*() {
         yield* stop(id)
+        // Claude keeps its transcript; without this a deleted thread would come back in History.
+        const session = store.thread(id)?.session
+        if (session?.provider === "claude") store.hide(session.id)
         remembered.delete(id)
         store.deleteThread(id)
         files.removeThread(id)
@@ -202,6 +227,8 @@ export const ChatLive = Layer.effect(
         switch (event.type) {
           case "session":
             sessionId = event.id
+            // This thread represents the session, so History must not list it again.
+            if (thread.provider === "claude") store.hide(event.id)
             break
           case "activity":
             emit({ type: "activity", threadId: thread.id, activity: event.activity })
@@ -434,6 +461,8 @@ export const ChatLive = Layer.effect(
             if (patch.status === "closed") yield* stop(id)
             if (mode !== before.mode) remembered.delete(id)
             const thread = yield* requireThread(id)
+            // A reopened thread has to appear under its folder again.
+            if (patch.status === "open" && thread.status === "closed") yield* addProject(thread.cwd)
             const { effort: _effort, ...rest } = thread
             yield* putThread({
               ...rest,
@@ -459,15 +488,45 @@ export const ChatLive = Layer.effect(
 
       send: (id, text, attachments, issues) => lock.withPermit(send(id, text, attachments, issues)),
 
+      history: () =>
+        Effect.map(claudeSessions, (sessions) =>
+          sessions.filter((h) => !store.isHidden(h.sessionId) && !linked(h.sessionId))),
+
+      openHistory: (sessionId) =>
+        lock.withPermit(
+          Effect.gen(function*() {
+            const existing = linked(sessionId)
+            if (existing) return existing
+            const found = (yield* claudeSessions).find((h) => h.sessionId === sessionId)
+            if (!found) return yield* new ChatError({ status: 404, message: "Konverzace neexistuje" })
+            const messages = yield* Effect.tryPromise({
+              try: () => readTranscript(found),
+              catch: (error) => new ChatError({ status: 409, message: `Konverzaci nejde načíst: ${String(error)}` })
+            })
+            const thread: Thread = {
+              id: randomUUID(),
+              title: found.title,
+              status: "closed",
+              provider: "claude",
+              model: "default",
+              cwd: found.cwd,
+              mode: store.settings().defaultMode === "full" ? "ask" : store.settings().defaultMode,
+              createdAt: found.createdAt,
+              updatedAt: found.updatedAt,
+              messages,
+              // Reopening continues the very same Claude session.
+              session: { provider: "claude", id: sessionId, cwd: found.cwd }
+            }
+            yield* putThread(thread)
+            yield* store.save
+            return thread
+          })
+        ),
+
       createProject: (path) =>
         lock.withPermit(
           Effect.gen(function*() {
-            const folder = yield* directory(path)
-            const existing = store.projects().find((p) => p.path === folder)
-            if (existing) return existing
-            const project: Project = { id: randomUUID(), path: folder, createdAt: Date.now() }
-            store.putProjects([...store.projects(), project])
-            yield* publish({ type: "projects", projects: store.projects() })
+            const project = yield* addProject(yield* directory(path))
             yield* store.save
             return project
           })
@@ -478,8 +537,11 @@ export const ChatLive = Layer.effect(
           Effect.gen(function*() {
             const project = store.projects().find((p) => p.id === id)
             if (!project) return yield* new ChatError({ status: 404, message: "Projekt neexistuje" })
-            for (const thread of store.threads().filter((t) => t.cwd === project.path)) {
-              yield* removeThread(thread.id)
+            // Nothing is deleted: its threads are settled and stay in History.
+            for (const thread of store.threads().filter((t) => t.cwd === project.path && t.status === "open")) {
+              yield* stop(thread.id)
+              const current = yield* requireThread(thread.id)
+              yield* putThread({ ...current, status: "closed", updatedAt: Date.now() })
             }
             store.putProjects(store.projects().filter((p) => p.id !== id))
             yield* publish({ type: "projects", projects: store.projects() })

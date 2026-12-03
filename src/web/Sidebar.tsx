@@ -1,29 +1,45 @@
 import { useEffect, useRef, useState } from "react"
-import type { Project, Thread } from "../shared/schema.ts"
-import { searchThreads, type Hit } from "./search.ts"
+import type { Activity, HistorySession, Project, Thread } from "../shared/schema.ts"
+import { DuchIcon } from "./DuchIcon.tsx"
+import { matches, searchThreads, type Hit } from "./search.ts"
 import { isRunning } from "./state.ts"
 
 export const folderName = (path: string) => path.split("/").filter(Boolean).at(-1) ?? "/"
 
+const day = new Intl.DateTimeFormat("cs-CZ", { day: "numeric", month: "numeric", year: "2-digit" })
+
 interface Props {
   readonly projects: ReadonlyArray<Project>
   readonly threads: ReadonlyArray<Thread>
+  /** Claude Code conversations that have not been opened here yet. */
+  readonly sessions: ReadonlyArray<HistorySession>
+  readonly activity: Readonly<Record<string, Activity>>
   readonly selectedId: string | undefined
   /** Threads where the agent is blocked on the user. */
   readonly needsAttention: ReadonlySet<string>
   readonly onSelect: (id: string) => void
+  readonly onOpenSession: (sessionId: string) => void
+  readonly onSettle: (thread: Thread) => void
   readonly onAddFolder: () => void
   readonly onNewThread: (project: Project) => void
   readonly onRemoveProject: (project: Project) => void
   readonly onSettings: () => void
 }
 
+type Entry =
+  | { readonly at: number; readonly hit: Hit }
+  | { readonly at: number; readonly session: HistorySession }
+
 export function Sidebar({
   projects,
   threads,
+  sessions,
+  activity,
   selectedId,
   needsAttention,
   onSelect,
+  onOpenSession,
+  onSettle,
   onAddFolder,
   onNewThread,
   onRemoveProject,
@@ -46,8 +62,8 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
-  const row = ({ snippet, thread }: Hit) => (
-    <li key={thread.id}>
+  const row = ({ snippet, thread }: Hit, meta: string) => (
+    <li key={thread.id} className={thread.status}>
       <button
         type="button"
         className="thread"
@@ -57,29 +73,43 @@ export function Sidebar({
         <span className="thread-title">{thread.title}</span>
         {snippet && <span className="thread-snippet">{snippet}</span>}
         <span className="thread-meta">
-          {isRunning(thread) && <span className="pulse" aria-label="odpovídá" />}
-          {thread.provider} · {thread.model}
+          {isRunning(thread) && (
+            <DuchIcon fast={activity[thread.id] === "thinking"} size={18} label="odpovídá" />
+          )}
+          {meta}
           {needsAttention.has(thread.id) && <span className="attention">čeká na tebe</span>}
         </span>
       </button>
+      {thread.status === "open" && (
+        <button
+          type="button"
+          className="settle"
+          aria-label={`Settle: ${thread.title}`}
+          title="Settle (přesune do History)"
+          onClick={() => onSettle(thread)}
+        >
+          ✓
+        </button>
+      )}
     </li>
   )
 
-  const group = (items: ReadonlyArray<Hit>, status: Thread["status"], label: string) =>
-    items.length > 0 && (
-      <div className={`group group-${status}`}>
-        <h3>
-          {label} <span>{items.length}</span>
-        </h3>
-        <ul>{items.map(row)}</ul>
-      </div>
-    )
-
+  const searching = query.trim() !== ""
   const shown = projects
     .toSorted((a, b) => a.createdAt - b.createdAt)
-    .map((project) => ({ project, own: hits.filter((hit) => hit.thread.cwd === project.path) }))
+    .map((project) => ({
+      project,
+      open: hits.filter((hit) => hit.thread.cwd === project.path && hit.thread.status === "open")
+    }))
     // While searching, folders without a match only add noise.
-    .filter(({ own }) => !query.trim() || own.length > 0)
+    .filter(({ open, project }) => !searching || open.length > 0 || matches(query, project.path))
+
+  const history: ReadonlyArray<Entry> = [
+    ...hits.filter((hit) => hit.thread.status === "closed").map((hit) => ({ at: hit.thread.updatedAt, hit })),
+    ...sessions
+      .filter((s) => matches(query, s.title, s.cwd))
+      .map((session) => ({ at: session.updatedAt, session }))
+  ].toSorted((a, b) => b.at - a.at)
 
   return (
     <aside className="sidebar">
@@ -102,7 +132,7 @@ export function Sidebar({
         </button>
       </div>
       <nav aria-label="Složky a thready">
-        {shown.map(({ project, own }) => (
+        {shown.map(({ open, project }) => (
           <section key={project.id} className="project" aria-label={folderName(project.path)}>
             <header>
               <h2 title={project.path}>📁 {folderName(project.path)}</h2>
@@ -124,22 +154,35 @@ export function Sidebar({
                 +
               </button>
             </header>
-            {group(
-              own.filter((h) => h.thread.status === "open"),
-              "open",
-              "Otevřené"
-            )}
-            {group(
-              own.filter((h) => h.thread.status === "closed"),
-              "closed",
-              "Uzavřené"
-            )}
-            {own.length === 0 && <p className="empty">Zatím žádný thread.</p>}
+            <ul>{open.map((hit) => row(hit, `${hit.thread.provider} · ${hit.thread.model}`))}</ul>
+            {open.length === 0 && <p className="empty">Žádný otevřený thread.</p>}
           </section>
         ))}
         {projects.length === 0 && <p className="empty">Přidej složku tlačítkem +.</p>}
         {projects.length > 0 && shown.length === 0 && <p className="empty">Nic nenalezeno.</p>}
       </nav>
+      <section className="history" aria-label="History">
+        <h2>
+          History <span>{history.length}</span>
+        </h2>
+        <ul>
+          {history.map((entry) =>
+            "hit" in entry ? (
+              row(entry.hit, `📁 ${folderName(entry.hit.thread.cwd)} · ${day.format(entry.at)}`)
+            ) : (
+              <li key={entry.session.sessionId} className="closed">
+                <button type="button" className="thread" onClick={() => onOpenSession(entry.session.sessionId)}>
+                  <span className="thread-title">{entry.session.title}</span>
+                  <span className="thread-meta" title={entry.session.cwd}>
+                    📁 {folderName(entry.session.cwd)} · {day.format(entry.at)}
+                  </span>
+                </button>
+              </li>
+            )
+          )}
+        </ul>
+        {history.length === 0 && <p className="empty">{searching ? "Nic nenalezeno." : "Zatím prázdná."}</p>}
+      </section>
       <button type="button" onClick={onSettings}>
         Nastavení
       </button>

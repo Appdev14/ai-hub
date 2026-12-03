@@ -32,12 +32,15 @@ Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web`. Kontrola:
 
 - Tlačítko `+` přidá lokální složku, `+` u složky v ní založí thread. Složka je pracovním adresářem agenta.
 - Pro každý thread AI, konkrétní model, effort a režim oprávnění. Seznam modelů a úrovní se při startu čte z CLI.
+- Panel dole má **History**: uzavřené thready a všechny konverzace z Claude Code na tomto počítači, i ty z terminálu. Konverzace se načte po rozkliknutí, „Znovu otevřít“ naváže na stejnou Claude session. Do souborů Claude appka sama nezapisuje ani z nich nemaže.
+- Otevřený thread uzavřeš fajfkou v panelu. Hledání podle jména složky najde i uzavřené.
+- Během odpovědi běží animovaný duch (`dusik_animace.svg`), při přemýšlení dvakrát rychleji.
 - `#` nabídne issues z GitHub repozitáře složky. Vybrané číslo se zvýrazní a model k němu dostane název a odkaz. `Esc` nechá `#` jako obyčejný text. Potřebuje přihlášené `gh`.
 - Náhledy příloh: obrázky, PDF, text a kód, kancelářské dokumenty (převádí LibreOffice).
 - Žádosti o schválení příkazů a úprav, otázky od agenta, „Povolit pro tento chat“.
 - Průběžný text, volání nástrojů s výstupem, stav, časomíra a tokeny.
 - Přerušení tlačítkem nebo `Esc` ukončí CLI i běžící příkaz. Konverzace pak pokračuje v téže session.
-- Fronta zprávy během odpovědi, otevřené a uzavřené thready, nastavení.
+- Fronta zprávy během odpovědi, nastavení.
 - `/` otevře nabídku příkazů (šipky, `Tab`/`Enter`, `Esc`). Claude: vše, co hlásí CLI. Codex: tvoje skilly, `/compact` a `/review`.
 - Přílohy: tlačítko, přetažení nebo vložení ze schránky, 10 souborů po 20 MB.
 - Hledání v otevřených i uzavřených chatech (`Ctrl+K`), bez ohledu na diakritiku.
@@ -70,7 +73,9 @@ Server umí spustit na počítači cokoli. Poslouchá jen na `127.0.0.1`, vyžad
 - Příkazy Claude Code, které fungují jen v interaktivním terminálu, v nabídce nejsou nebo nic neudělají.
 - Nahrané, ale neodeslané přílohy zůstanou na disku do smazání chatu.
 - Nabídka `#` bere nejvýš 200 issues, bez pull requestů.
-- Odebrání složky smaže i její thready a přílohy, soubory ve složce ne.
+- Odebrání složky její thready jen uzavře, zůstanou v History.
+- History obsahuje jen Claude Code, konverzace Codexu se neimportují. V neotevřených konverzacích se hledá podle názvu a složky, ne v textu zpráv.
+- Smazaný thread se v History už neukáže, přepis na disku ale zůstane.
 - Pokud Codex hlásí `bwrap: loopback: Failed RTM_NEWADDR`, jeho sandbox blokuje AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). Týká se to i Codexu v terminálu.
 - Příkazy spuštěné na pozadí neběží dál po skončení tahu.
 - Fronta zpráv žije jen v otevřené kartě prohlížeče.

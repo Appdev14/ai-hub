@@ -137,6 +137,15 @@ export const Settings = Schema.Struct({
 export type Settings = typeof Settings.Type
 
 /** What is on disk. Fields added after the first version are optional here. */
+/** A Claude Code conversation stored on this machine. */
+export interface HistorySession {
+  readonly sessionId: string
+  readonly title: string
+  readonly cwd: string
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
 export const AppData = Schema.Struct({
   threads: Schema.Array(
     Schema.Struct({
@@ -149,7 +158,9 @@ export const AppData = Schema.Struct({
     ...Settings.fields,
     defaultMode: Schema.optionalKey(PermissionMode)
   }),
-  projects: Schema.optionalKey(Schema.Array(Project))
+  projects: Schema.optionalKey(Schema.Array(Project)),
+  /** Claude sessions already shown as a thread, or deleted from this app. */
+  hidden: Schema.optionalKey(Schema.Array(Schema.String))
 })
 export type AppData = typeof AppData.Type
 

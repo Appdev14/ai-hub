@@ -13,6 +13,7 @@ import { SettingsDialog } from "./SettingsDialog.tsx"
 import { folderName, Sidebar } from "./Sidebar.tsx"
 import { isRunning, useServerState } from "./state.ts"
 import { mentioned } from "./triggers.ts"
+import { useHistory } from "./useHistory.ts"
 
 type ByThread<A> = Readonly<Record<string, A | undefined>>
 
@@ -45,6 +46,7 @@ export function App() {
   const report = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : String(cause))
   }, [])
+  const sessions = useHistory(Object.keys(state.threads).toSorted().join(), report)
 
   const select = (id: string | undefined) => {
     setSelectedId(id)
@@ -186,13 +188,23 @@ export function App() {
   return (
     <div className="layout">
       <Sidebar
+        sessions={sessions}
+        activity={state.activity}
+        onOpenSession={(sessionId) => {
+          api.openHistory(sessionId).then((opened) => select(opened.id), report)
+        }}
+        onSettle={(settled) => {
+          unqueue(settled.id)
+          api.updateThread(settled.id, { status: "closed" }).catch(report)
+        }}
         projects={state.projects}
         onAddFolder={() => setFolderOpen(true)}
         onNewThread={newThread}
         onRemoveProject={(project) => {
-          const count = Object.values(state.threads).filter((t) => t.cwd === project.path).length
-          const warning = count > 0 ? ` a smazat ${count} threadů i s přílohami? Nejde to vrátit` : ""
-          if (!confirm(`Odebrat složku „${folderName(project.path)}“${warning}? Soubory na disku zůstanou.`)) return
+          const open = Object.values(state.threads).filter((t) => t.cwd === project.path && t.status === "open")
+          const note = open.length > 0 ? ` Otevřené thready (${open.length}) se přesunou do History.` : ""
+          if (!confirm(`Odebrat složku „${folderName(project.path)}“?${note} Soubory na disku zůstanou.`)) return
+          for (const t of open) unqueue(t.id)
           api.removeProject(project.id).catch(report)
         }}
         threads={Object.values(state.threads)}
