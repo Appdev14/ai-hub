@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
-import type { ModelInfo, PermissionMode, Question, ToolPart, Usage } from "../../shared/schema.ts"
+import type { CommandInfo, ModelInfo, PermissionMode, Question, ToolPart, Usage } from "../../shared/schema.ts"
 import type { Provider, ProviderEvent, TurnRequest } from "./types.ts"
-import { isRecord, killTree, num, str, truncate, type JsonRecord } from "./util.ts"
+import { isRecord, killTree, num, slashCommand, str, truncate, withFiles, type JsonRecord } from "./util.ts"
 
 export const codexModes: Record<PermissionMode, { approvalPolicy: string; sandbox: string }> = {
   plan: { approvalPolicy: "never", sandbox: "read-only" },
@@ -136,13 +136,16 @@ export const answerServerRequest = async (
   return undefined
 }
 
-/**
- * Runs one turn over `codex app-server` (JSON lines over stdio), with the
- * user's own config, MCP servers and AGENTS.md.
- */
-const run = (request: TurnRequest): Promise<void> => {
-  if (request.signal.aborted) return Promise.resolve()
-  const child = spawn("codex", ["app-server"], { cwd: request.cwd, detached: true, stdio: ["pipe", "pipe", "pipe"] })
+interface Handlers {
+  readonly notification: (method: string, params: JsonRecord) => void
+  /** Returns undefined for requests we do not support. */
+  readonly serverRequest: (method: string, params: JsonRecord) => Promise<unknown>
+  readonly failed: (error: Error) => void
+}
+
+/** A `codex app-server` process speaking JSON lines over stdio. */
+const connect = (cwd: string, handlers: Handlers) => {
+  const child = spawn("codex", ["app-server"], { cwd, detached: true, stdio: ["pipe", "pipe", "pipe"] })
 
   let stderr = ""
   child.stderr.on("data", (chunk) => {
@@ -162,24 +165,122 @@ const run = (request: TurnRequest): Promise<void> => {
       send({ id, method, params })
     })
 
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    let message: unknown
+    try {
+      message = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!isRecord(message)) return
+    const params = isRecord(message.params) ? message.params : {}
+    if (typeof message.method === "string") {
+      if (message.id === undefined) return handlers.notification(message.method, params)
+      const id = message.id
+      void handlers.serverRequest(message.method, params).then(
+        (result) =>
+          send(result === undefined ? { id, error: { code: -32601, message: "Unsupported" } } : { id, result }),
+        () => send({ id, error: { code: -32603, message: "Failed" } })
+      )
+      return
+    }
+    const waiting = pending.get(num(message.id))
+    if (!waiting) return
+    pending.delete(num(message.id))
+    if (isRecord(message.error)) waiting.reject(new Error(str(message.error.message)))
+    else waiting.resolve(isRecord(message.result) ? message.result : {})
+  })
+
+  const fail = (reason: string) => {
+    const error = new Error([reason, stderr.trim()].filter(Boolean).join("\n"))
+    for (const waiting of pending.values()) waiting.reject(error)
+    pending.clear()
+    handlers.failed(error)
+  }
+  child.on("error", (error) => fail(error.message))
+  child.on("exit", (code) => fail(`codex app-server skončil (kód ${code})`))
+
+  let stopped: Promise<void> | undefined
+  return {
+    call,
+    stop: () => (stopped ??= killTree(child)),
+    initialize: async () => {
+      await call("initialize", {
+        clientInfo: { name: "ai-hub", title: "ai-hub", version: "0.1.0" },
+        capabilities: null
+      })
+      send({ method: "initialized" })
+    }
+  }
+}
+
+type Connection = ReturnType<typeof connect>
+
+const listSkills = async (connection: Connection, cwd: string): Promise<ReadonlyArray<JsonRecord>> => {
+  const result = await connection.call("skills/list", { cwds: [cwd] })
+  const entry = Array.isArray(result.data) ? result.data.find(isRecord) : undefined
+  const skills = entry && Array.isArray(entry.skills) ? entry.skills : []
+  return skills.filter(isRecord).filter((skill) => skill.enabled !== false)
+}
+
+/** Slash commands that exist in the Codex TUI and have an app-server equivalent. */
+const builtins: ReadonlyArray<CommandInfo> = [
+  { name: "compact", description: "Zhutnit dosavadní konverzaci", argumentHint: "" },
+  { name: "review", description: "Zkontrolovat necommitnuté změny", argumentHint: "[na co se zaměřit]" }
+]
+
+const commands = async (cwd: string): Promise<ReadonlyArray<CommandInfo>> => {
+  const connection = connect(cwd, { notification: () => {}, serverRequest: async () => undefined, failed: () => {} })
+  try {
+    await connection.initialize()
+    const skills = await listSkills(connection, cwd)
+    return [
+      ...builtins,
+      ...skills.map((s) => ({ name: str(s.name), description: str(s.shortDescription) || str(s.description), argumentHint: "" }))
+    ]
+  } finally {
+    await connection.stop()
+  }
+}
+
+/**
+ * Runs one turn over `codex app-server`, with the user's own config, MCP
+ * servers and AGENTS.md.
+ */
+const run = (request: TurnRequest): Promise<void> => {
+  if (request.signal.aborted) return Promise.resolve()
+  const command = slashCommand(request.prompt)
+
   let threadId = ""
   let turnId = ""
   let before: Usage | undefined
+  let wrote = false
   const items = new Map<string, JsonRecord>()
   const ended = Promise.withResolvers<void>()
   const turnEnded = ended.promise
-  const settle = (error?: Error) => (error ? ended.reject(error) : ended.resolve())
   turnEnded.catch(() => {})
+
+  const write = (block: string, text: string) => {
+    wrote = true
+    request.emit({ type: "delta", block, text })
+  }
 
   const onNotification = (method: string, params: JsonRecord) => {
     // Sub-agents report under their own thread ids.
     if (params.threadId !== threadId) return
-    if (method === "item/agentMessage/delta") {
-      request.emit({ type: "delta", block: str(params.itemId), text: str(params.delta) })
+    if (method === "turn/started" && isRecord(params.turn)) {
+      turnId = str(params.turn.id)
+    } else if (method === "item/agentMessage/delta") {
+      write(str(params.itemId), str(params.delta))
     } else if ((method === "item/started" || method === "item/completed") && isRecord(params.item)) {
       const item = params.item
       items.set(str(item.id), item)
       if (item.type === "reasoning") request.emit({ type: "activity", activity: "thinking" })
+      if (method === "item/completed" && item.type === "contextCompaction") {
+        write("compact", "_Konverzace byla zhutněna._")
+      }
+      // A review reports its text here rather than as an agent message.
+      if (method === "item/completed" && item.type === "exitedReviewMode" && !wrote) write("review", str(item.review))
       const event = codexTool(item, method === "item/completed")
       if (event) {
         request.emit({ type: "activity", activity: "working" })
@@ -207,61 +308,58 @@ const run = (request: TurnRequest): Promise<void> => {
           message: isRecord(turn.error) ? str(turn.error.message) : "Codex: tah selhal"
         })
       }
-      settle()
+      ended.resolve()
     }
   }
 
-  const onLine = (line: string) => {
-    let message: unknown
-    try {
-      message = JSON.parse(line)
-    } catch {
-      return
-    }
-    if (!isRecord(message)) return
-    const params = isRecord(message.params) ? message.params : {}
-    if (typeof message.method === "string") {
-      if (message.id === undefined) return onNotification(message.method, params)
-      const id = message.id
-      void answerServerRequest(message.method, params, request, items).then(
-        (result) =>
-          send(result === undefined ? { id, error: { code: -32601, message: "Unsupported" } } : { id, result }),
-        () => send({ id, error: { code: -32603, message: "Failed" } })
-      )
-      return
-    }
-    const waiting = pending.get(num(message.id))
-    if (!waiting) return
-    pending.delete(num(message.id))
-    if (isRecord(message.error)) waiting.reject(new Error(str(message.error.message)))
-    else waiting.resolve(isRecord(message.result) ? message.result : {})
-  }
-  createInterface({ input: child.stdout }).on("line", onLine)
+  const connection = connect(request.cwd, {
+    notification: onNotification,
+    serverRequest: (method, params) => answerServerRequest(method, params, request, items),
+    failed: ended.reject
+  })
 
-  const fail = (reason: string) => {
-    const error = new Error([reason, stderr.trim()].filter(Boolean).join("\n"))
-    for (const waiting of pending.values()) waiting.reject(error)
-    pending.clear()
-    settle(error)
-  }
-  child.on("error", (error) => fail(error.message))
-  child.on("exit", (code) => fail(`codex app-server skončil (kód ${code})`))
-
-  let stopped: Promise<void> | undefined
-  const stop = () => (stopped ??= killTree(child))
   const onAbort = () => {
     // Ask politely first so Codex stops its commands and records the interrupt.
-    const polite = turnId ? call("turn/interrupt", { threadId, turnId }).then(() => turnEnded) : Promise.resolve()
-    void Promise.race([polite.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]).then(stop)
+    const polite = turnId
+      ? connection.call("turn/interrupt", { threadId, turnId }).then(() => turnEnded)
+      : Promise.resolve()
+    void Promise.race([polite.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]).then(connection.stop)
   }
   request.signal.addEventListener("abort", onAbort, { once: true })
 
+  const startTurn = async () => {
+    if (command?.name === "compact") {
+      if (!request.resume) {
+        write("compact", "Není co zhutnit.")
+        request.emit({ type: "completed" })
+        return ended.resolve()
+      }
+      await connection.call("thread/compact/start", { threadId })
+    } else if (command?.name === "review") {
+      await connection.call("review/start", {
+        threadId,
+        delivery: "inline",
+        target: command.args ? { type: "custom", instructions: command.args } : { type: "uncommittedChanges" }
+      })
+    } else {
+      const skill = command
+        ? (await listSkills(connection, request.cwd)).find((s) => s.name === command.name)
+        : undefined
+      await connection.call("turn/start", {
+        threadId,
+        input: [
+          { type: "text", text: withFiles(request.prompt, request.files), text_elements: [] },
+          ...request.files
+            .filter((f) => f.mime.startsWith("image/"))
+            .map((f) => ({ type: "localImage", path: f.path })),
+          ...(skill ? [{ type: "skill", name: str(skill.name), path: str(skill.path) }] : [])
+        ]
+      })
+    }
+  }
+
   const main = async () => {
-    await call("initialize", {
-      clientInfo: { name: "ai-hub", title: "ai-hub", version: "0.1.0" },
-      capabilities: null
-    })
-    send({ method: "initialized" })
+    await connection.initialize()
     const options = {
       cwd: request.cwd,
       ...codexModes[request.mode],
@@ -270,16 +368,12 @@ const run = (request: TurnRequest): Promise<void> => {
       ...(request.instructions ? { developerInstructions: request.instructions } : {})
     }
     const opened = request.resume
-      ? await call("thread/resume", { threadId: request.resume, ...options })
-      : await call("thread/start", options)
+      ? await connection.call("thread/resume", { threadId: request.resume, ...options })
+      : await connection.call("thread/start", options)
     threadId = isRecord(opened.thread) ? str(opened.thread.id) : ""
     request.emit({ type: "session", id: threadId })
     if (request.signal.aborted) return
-    const started = await call("turn/start", {
-      threadId,
-      input: [{ type: "text", text: request.prompt, text_elements: [] }]
-    })
-    turnId = isRecord(started.turn) ? str(started.turn.id) : ""
+    await startTurn()
     await turnEnded
   }
 
@@ -291,7 +385,7 @@ const run = (request: TurnRequest): Promise<void> => {
       // On interrupt, give the polite path its moment before killing.
       if (request.signal.aborted) await Promise.race([turnEnded.catch(() => {}), new Promise((r) => setTimeout(r, 1500))])
       request.signal.removeEventListener("abort", onAbort)
-      await stop()
+      await connection.stop()
     })
 }
 
@@ -316,5 +410,6 @@ export const readCodexModels = (): ReadonlyArray<ModelInfo> => {
 
 export const codexProvider = (available: boolean): Provider => ({
   info: { id: "codex", name: "Codex", available, models: readCodexModels() },
-  run
+  run,
+  commands
 })

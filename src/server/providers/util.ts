@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process"
+import type { StoredFile } from "./types.ts"
 
 export type JsonRecord = Record<string, unknown>
 
@@ -13,6 +14,19 @@ const LIMIT = 20_000
 
 export const truncate = (text: string): string =>
   text.length > LIMIT ? `${text.slice(0, LIMIT)}\n… (zkráceno, ${text.length} znaků)` : text
+
+/** Splits "/name rest" into its parts; undefined for ordinary messages. */
+export const slashCommand = (prompt: string): { name: string; args: string } | undefined => {
+  const match = /^\/([\w:.-]+)(?:\s+([\s\S]*))?$/.exec(prompt.trim())
+  return match?.[1] ? { name: match[1], args: match[2] ?? "" } : undefined
+}
+
+/** Tells the agent where the attached files are, so it can open them with its tools. */
+export const withFiles = (prompt: string, files: ReadonlyArray<StoredFile>): string => {
+  if (files.length === 0) return prompt
+  const list = files.map((f) => `- ${f.path}`).join("\n")
+  return `${prompt}\n\nAttached files (open them to see their content):\n${list}`.trim()
+}
 
 const signalGroup = (child: ChildProcess, signal: NodeJS.Signals) => {
   try {

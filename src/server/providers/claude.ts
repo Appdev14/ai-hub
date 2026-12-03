@@ -1,10 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { accessSync, constants } from "node:fs"
-import { delimiter, join } from "node:path"
-import { query, type CanUseTool, type PermissionMode as SdkMode } from "@anthropic-ai/claude-agent-sdk"
+import { accessSync, constants, readFileSync } from "node:fs"
+import { delimiter, dirname, join } from "node:path"
+import { query, type CanUseTool, type PermissionMode as SdkMode, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk"
 import type { PermissionMode, Question, Usage } from "../../shared/schema.ts"
 import type { Provider, ProviderEvent, TurnRequest } from "./types.ts"
-import { isRecord, killTree, num, str, truncate } from "./util.ts"
+import { isRecord, killTree, num, str, truncate, withFiles } from "./util.ts"
 
 const sdkModes: Record<PermissionMode, SdkMode> = {
   plan: "plan",
@@ -52,6 +52,8 @@ export const claudeMapper = () => {
   let finished: Usage = { input: 0, cached: 0, output: 0 }
   let current: Usage = { input: 0, cached: 0, output: 0 }
   let messageId = ""
+  const streamed = new Set<string>()
+  let compacted = false
 
   const total = (): ProviderEvent => ({
     type: "usage",
@@ -79,6 +81,7 @@ export const claudeMapper = () => {
           output: finished.output + current.output
         }
         messageId = str(event.message.id)
+        streamed.add(messageId)
         current = toUsage(event.message.usage)
         return [total()]
       }
@@ -98,12 +101,24 @@ export const claudeMapper = () => {
       return []
     }
 
-    // Text already arrived as deltas; full messages are only needed for tools.
+    if (message.type === "system" && message.subtype === "compact_boundary") {
+      compacted = true
+      return [{ type: "delta", block: "compact", text: "_Konverzace byla zhutněna._" }]
+    }
+
+    // Streamed text already arrived as deltas. Output of local commands such as
+    // /context is never streamed, so it only exists in the full message.
     if ((message.type === "assistant" || message.type === "user") && isRecord(message.message)) {
       const content = message.message.content
       if (!Array.isArray(content)) return []
-      return content.flatMap((block: unknown): ReadonlyArray<ProviderEvent> => {
+      const id = str(message.message.id)
+      // After compaction the CLI repeats kept messages; those are not new output.
+      const unstreamed = message.type === "assistant" && !nested && !compacted && !streamed.has(id)
+      return content.flatMap((block: unknown, index): ReadonlyArray<ProviderEvent> => {
         if (!isRecord(block)) return []
+        if (unstreamed && block.type === "text") {
+          return [{ type: "delta", block: `${id}:${index}`, text: str(block.text) }]
+        }
         if (block.type === "tool_use") {
           const name = str(block.name)
           return [{
@@ -200,6 +215,69 @@ export const findExecutable = (name: string): string | undefined => {
   return undefined
 }
 
+const INLINE_IMAGE_LIMIT = 3.5 * 1024 * 1024
+
+/**
+ * Images go inline so the model sees them right away. Streaming input has to
+ * stay open until the turn ends, or permission replies cannot be delivered.
+ */
+const promptFor = (request: TurnRequest, ended: Promise<void>): string | AsyncIterable<SDKUserMessage> => {
+  const text = withFiles(request.prompt, request.files)
+  const images = request.files.filter((f) => f.mime.startsWith("image/") && f.size <= INLINE_IMAGE_LIMIT)
+  if (images.length === 0) return text
+  return (async function*() {
+    yield {
+      type: "user",
+      parent_tool_use_id: null,
+      message: {
+        role: "user",
+        content: [
+          ...images.map((image) => ({
+            type: "image" as const,
+            source: {
+              type: "base64" as const,
+              media_type: image.mime as "image/png",
+              data: readFileSync(image.path).toString("base64")
+            }
+          })),
+          { type: "text" as const, text }
+        ]
+      }
+    }
+    await ended
+  })()
+}
+
+/** Asks the CLI which slash commands it has here, without sending any message. */
+const commands = async (cwd: string) => {
+  const executable = findExecutable("claude")
+  if (!executable) return []
+  const idle = Promise.withResolvers<void>()
+  const abort = new AbortController()
+  const session = query({
+    // eslint-disable-next-line require-yield
+    prompt: (async function*(): AsyncGenerator<SDKUserMessage> {
+      await idle.promise
+    })(),
+    options: {
+      abortController: abort,
+      cwd,
+      pathToClaudeCodeExecutable: executable,
+      settingSources: ["user", "project", "local"]
+    }
+  })
+  try {
+    const list = await Promise.race([
+      session.supportedCommands(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Příkazy se nenačetly včas")), 20_000).unref())
+    ])
+    return list.map((c) => ({ name: c.name, description: c.description, argumentHint: String(c.argumentHint ?? "") }))
+  } finally {
+    idle.resolve()
+    abort.abort()
+  }
+}
+
 /** Runs one turn through the user's own Claude Code: same tools, settings, MCP servers and CLAUDE.md. */
 const run = async (request: TurnRequest): Promise<void> => {
   const executable = findExecutable("claude")
@@ -216,11 +294,14 @@ const run = async (request: TurnRequest): Promise<void> => {
   request.signal.addEventListener("abort", onAbort, { once: true })
 
   const map = claudeMapper()
+  const ended = Promise.withResolvers<void>()
   let stderr = ""
   try {
     const stream = query({
-      prompt: request.prompt,
+      prompt: promptFor(request, ended.promise),
       options: {
+        // Attachments live outside the project; reading them needs no extra approval.
+        ...(request.files[0] ? { additionalDirectories: [dirname(dirname(request.files[0].path))] } : {}),
         abortController: abort,
         cwd: request.cwd,
         ...(request.model === "default" ? {} : { model: request.model }),
@@ -253,6 +334,7 @@ const run = async (request: TurnRequest): Promise<void> => {
     for await (const message of stream) {
       if (request.signal.aborted) break
       for (const event of map(message)) request.emit(event)
+      if (message.type === "result") ended.resolve()
     }
   } catch (error) {
     if (!request.signal.aborted) {
@@ -260,6 +342,7 @@ const run = async (request: TurnRequest): Promise<void> => {
       throw new Error([reason, stderr.trim()].filter(Boolean).join("\n"), { cause: error })
     }
   } finally {
+    ended.resolve()
     request.signal.removeEventListener("abort", onAbort)
     await stopped
   }
@@ -278,5 +361,6 @@ export const claudeProvider = (available: boolean): Provider => ({
       { id: "fable", label: "Fable" }
     ]
   },
-  run
+  run,
+  commands
 })

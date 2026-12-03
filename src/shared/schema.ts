@@ -38,6 +38,22 @@ export type ToolPart = typeof ToolPart.Type
 export const Part = Schema.Union([TextPart, ToolPart])
 export type Part = typeof Part.Type
 
+export const Attachment = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  mime: Schema.String,
+  size: Schema.Number
+})
+export type Attachment = typeof Attachment.Type
+
+export interface CommandInfo {
+  /** Without the leading slash. */
+  readonly name: string
+  readonly description: string
+  readonly argumentHint: string
+}
+
+
 export const Message = Schema.Struct({
   id: Schema.String,
   role: Schema.Literals(["user", "assistant"]),
@@ -50,7 +66,8 @@ export const Message = Schema.Struct({
   usage: Schema.optionalKey(Usage),
   /** Answer as an ordered mix of text and tool calls. `text` holds the text alone. */
   parts: Schema.optionalKey(Schema.Array(Part)),
-  error: Schema.optionalKey(Schema.String)
+  error: Schema.optionalKey(Schema.String),
+  attachments: Schema.optionalKey(Schema.Array(Attachment))
 })
 export type Message = typeof Message.Type
 
@@ -189,4 +206,13 @@ export const UpdateThreadBody = Schema.Struct({
 })
 export type UpdateThreadBody = typeof UpdateThreadBody.Type
 
-export const SendMessageBody = Schema.Struct({ text: Schema.String })
+export const SendMessageBody = Schema.Struct({
+  text: Schema.String,
+  attachments: Schema.optionalKey(Schema.Array(Schema.String))
+})
+
+export const UploadBody = Schema.Struct({
+  name: Schema.String,
+  /** File content, base64. */
+  data: Schema.String
+})

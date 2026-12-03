@@ -1,6 +1,14 @@
-import { Effect, Layer, Stream } from "effect"
+import { Effect, Layer, Schema, Stream } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
-import { CreateThreadBody, DecisionBody, SendMessageBody, Settings, UpdateThreadBody } from "../shared/schema.ts"
+import {
+  CreateThreadBody,
+  DecisionBody,
+  ProviderId,
+  SendMessageBody,
+  Settings,
+  UpdateThreadBody,
+  UploadBody
+} from "../shared/schema.ts"
 import { Chat, ChatError } from "./chat.ts"
 import { COOKIE, reject, sameToken } from "./guard.ts"
 
@@ -47,9 +55,43 @@ const login = (token: string) =>
     })
   })
 
+/** Only raster images render inline; everything else downloads, so nothing uploaded can run as a page. */
+const download = Effect.gen(function*() {
+  const chat = yield* Chat
+  const params = yield* HttpRouter.params
+  const file = yield* chat.attachment(params.id ?? "", params.attachmentId ?? "")
+  const inline = file.mime.startsWith("image/")
+  return yield* HttpServerResponse.file(file.path, {
+    contentType: inline ? file.mime : "application/octet-stream",
+    headers: {
+      "x-content-type-options": "nosniff",
+      "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(file.name)}`
+    }
+  })
+}).pipe(Effect.catch(() => Effect.succeed(HttpServerResponse.text("Nenalezeno", { status: 404 }))))
+
+const listCommands = respond(Effect.gen(function*() {
+  const chat = yield* Chat
+  const request = yield* HttpServerRequest.HttpServerRequest
+  const query = new URL(request.url, "http://localhost").searchParams
+  const provider = yield* Schema.decodeUnknownEffect(ProviderId)(query.get("provider"))
+  return yield* chat.commands(provider, query.get("cwd") ?? "")
+}))
+
 export const apiRoutes = (token: string) => Layer.mergeAll(
   HttpRouter.add("GET", "/api/login", login(token)),
   HttpRouter.add("GET", "/api/ping", HttpServerResponse.text("ok")),
+  HttpRouter.add("GET", "/api/commands", listCommands),
+  HttpRouter.add("GET", "/api/threads/:id/attachments/:attachmentId", download),
+  HttpRouter.add(
+    "POST",
+    "/api/threads/:id/attachments",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      const { data, name } = yield* body(UploadBody)
+      return yield* chat.upload(yield* threadId, name, data)
+    }))
+  ),
   HttpRouter.add(
     "POST",
     "/api/threads/:id/approvals/:approvalId",
@@ -90,8 +132,8 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
     "/api/threads/:id/messages",
     respond(Effect.gen(function*() {
       const chat = yield* Chat
-      const { text } = yield* body(SendMessageBody)
-      yield* chat.send(yield* threadId, text)
+      const { attachments, text } = yield* body(SendMessageBody)
+      yield* chat.send(yield* threadId, text, attachments ?? [])
     }))
   ),
   HttpRouter.add(

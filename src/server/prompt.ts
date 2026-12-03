@@ -1,7 +1,12 @@
-import type { Message } from "../shared/schema.ts"
+import type { Attachment, Message } from "../shared/schema.ts"
 
-const body = (message: Message): string => {
-  if (!message.parts) return message.text
+type PathOf = (attachment: Attachment) => string
+
+const body = (message: Message, pathOf: PathOf): string => {
+  if (!message.parts) {
+    const files = (message.attachments ?? []).map((a) => `(attached file: ${pathOf(a)})`)
+    return [message.text, ...files].filter(Boolean).join("\n")
+  }
   return message.parts
     .map((part) => part.type === "text" ? part.text : `(tool ${part.name}: ${part.summary} – ${part.status})`)
     .join("\n")
@@ -11,9 +16,15 @@ const body = (message: Message): string => {
  * Builds the prompt for a turn with no resumable CLI session (provider or
  * folder switch, failed turn): earlier history is replayed as text.
  */
-export const buildPrompt = (history: ReadonlyArray<Message>, text: string): string => {
+export const buildPrompt = (
+  history: ReadonlyArray<Message>,
+  text: string,
+  pathOf: PathOf = (a) => a.name
+): string => {
+  // A slash command must reach the CLI untouched.
+  if (text.startsWith("/")) return text
   const past = history.flatMap((m) => {
-    const content = body(m)
+    const content = body(m, pathOf)
     if (content === "") return []
     const note = m.status === "interrupted" ? " (interrupted by the user)" : ""
     return [`[${m.role}${note}]\n${content}`]

@@ -48,6 +48,7 @@ export const recover = (thread: Thread): Thread => {
 }
 
 export class Store extends Context.Service<Store, {
+  readonly dataDir: string
   readonly threads: () => ReadonlyArray<Thread>
   readonly thread: (id: string) => Thread | undefined
   readonly putThread: (thread: Thread) => void
@@ -100,6 +101,7 @@ export const StoreLive = (dataDir: string) =>
       )
 
       return {
+        dataDir,
         threads: () => [...threads.values()],
         thread: (id) => threads.get(id),
         putThread: (thread) => void threads.set(thread.id, thread),

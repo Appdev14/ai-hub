@@ -1,0 +1,33 @@
+import type { Thread } from "../shared/schema.ts"
+
+/** Case and diacritics do not matter: "resit" finds "Řešit". */
+export const fold = (text: string): string => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+
+export interface Hit {
+  readonly thread: Thread
+  /** Surrounding text when the match is inside a message rather than the title. */
+  readonly snippet?: string
+}
+
+/** Every word must appear somewhere in the title or the messages. */
+export const searchThreads = (threads: ReadonlyArray<Thread>, query: string): ReadonlyArray<Hit> => {
+  const words = fold(query).split(/\s+/).filter(Boolean)
+  if (words.length === 0) return threads.map((thread) => ({ thread }))
+  return threads.flatMap((thread): ReadonlyArray<Hit> => {
+    const texts = thread.messages.flatMap((m) => [m.text, ...(m.attachments ?? []).map((a) => a.name)])
+    const everything = fold([thread.title, ...texts].join("\n"))
+    if (!words.every((word) => everything.includes(word))) return []
+    const title = fold(thread.title)
+    if (words.every((word) => title.includes(word))) return [{ thread }]
+    for (const text of texts) {
+      // Precomposed Czech letters fold one to one, so positions line up with the original.
+      const original = text.normalize("NFC")
+      const at = fold(original).indexOf(words.find((word) => !title.includes(word)) ?? "")
+      if (at >= 0) {
+        const start = Math.max(0, at - 20)
+        return [{ thread, snippet: `${start > 0 ? "…" : ""}${original.slice(start, at + 50).replaceAll("\n", " ")}` }]
+      }
+    }
+    return [{ thread }]
+  })
+}

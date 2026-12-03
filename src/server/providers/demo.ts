@@ -12,6 +12,7 @@ export const demoProvider: Provider = {
       { id: "demo-slow", label: "Demo pomalé" }
     ]
   },
+  commands: async () => [{ name: "tool", description: "Ukáže schvalování příkazu", argumentHint: "" }],
   run: async ({ ask, emit, mode, model, prompt, signal }) => {
     const slow = model === "demo-slow"
     const lastLine = prompt.trim().split("\n").at(-1) ?? ""

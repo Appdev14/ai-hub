@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { Thread } from "../shared/schema.ts"
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
+import type { Attachment, Thread } from "../shared/schema.ts"
 import { api } from "./api.ts"
 import { Approvals } from "./Approvals.tsx"
 import { Composer } from "./Composer.tsx"
@@ -11,13 +12,20 @@ import { SettingsDialog } from "./SettingsDialog.tsx"
 import { Sidebar } from "./Sidebar.tsx"
 import { isRunning, useServerState } from "./state.ts"
 
-type ByThread = Readonly<Record<string, string | undefined>>
+type ByThread<A> = Readonly<Record<string, A | undefined>>
+
+interface Outgoing {
+  readonly text: string
+  readonly attachments: ReadonlyArray<Attachment>
+}
 
 export function App() {
   const state = useServerState()
   const [selectedId, setSelectedId] = useState(() => location.hash.slice(1) || undefined)
-  const [drafts, setDrafts] = useState<ByThread>({})
-  const [queued, setQueued] = useState<ByThread>({})
+  const [drafts, setDrafts] = useState<ByThread<string>>({})
+  const [files, setFiles] = useState<ByThread<ReadonlyArray<Attachment>>>({})
+  const [uploading, setUploading] = useState<ByThread<number>>({})
+  const [queued, setQueued] = useState<ByThread<Outgoing>>({})
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [error, setError] = useState<string>()
   const input = useRef<HTMLTextAreaElement>(null)
@@ -51,28 +59,49 @@ export function App() {
     }, report)
   }
 
-  /** Puts the queued message back into the composer instead of sending it. */
-  const unqueue = useCallback((id: string) => {
-    setQueued((all) => {
-      const text = all[id]
-      if (text !== undefined) {
-        setDrafts((d) => ({ ...d, [id]: [text, d[id]].filter(Boolean).join("\n") }))
-      }
-      return { ...all, [id]: undefined }
-    })
+  /** Puts a message that was not sent back into the composer. */
+  const restore = useCallback((id: string, message: Outgoing) => {
+    setDrafts((d) => ({ ...d, [id]: [message.text, d[id]].filter(Boolean).join("\n") }))
+    setFiles((f) => ({ ...f, [id]: [...message.attachments, ...(f[id] ?? [])] }))
   }, [])
 
+  const unqueue = useCallback(
+    (id: string) => {
+      const message = queued[id]
+      if (!message) return
+      setQueued((all) => ({ ...all, [id]: undefined }))
+      restore(id, message)
+    },
+    [queued, restore]
+  )
+
   const deliver = useCallback(
-    (id: string, text: string) => {
+    (id: string, message: Outgoing) => {
       setError(undefined)
-      api.send(id, text).catch((cause: unknown) => {
+      api.send(id, message.text, message.attachments.map((a) => a.id)).catch((cause: unknown) => {
         // Never lose what the user typed.
-        setDrafts((d) => ({ ...d, [id]: d[id] || text }))
+        restore(id, message)
         report(cause)
       })
     },
-    [report]
+    [report, restore]
   )
+
+  const addFiles = (id: string, picked: ReadonlyArray<File>) => {
+    const free = MAX_ATTACHMENTS - (files[id]?.length ?? 0) - (uploading[id] ?? 0)
+    if (picked.length > free) report(new Error(`K jedné zprávě jde přidat nejvýš ${MAX_ATTACHMENTS} souborů`))
+    for (const file of picked.slice(0, Math.max(0, free))) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        report(new Error(`${file.name} je větší než 20 MB`))
+        continue
+      }
+      setUploading((u) => ({ ...u, [id]: (u[id] ?? 0) + 1 }))
+      api
+        .upload(id, file)
+        .then((saved) => setFiles((f) => ({ ...f, [id]: [...(f[id] ?? []), saved] })), report)
+        .finally(() => setUploading((u) => ({ ...u, [id]: (u[id] ?? 1) - 1 })))
+    }
+  }
 
   const stop = useCallback(
     (id: string) => {
@@ -85,11 +114,12 @@ export function App() {
 
   const send = () => {
     if (!thread) return
-    const text = (drafts[thread.id] ?? "").trim()
-    if (!text) return
+    const message: Outgoing = { text: (drafts[thread.id] ?? "").trim(), attachments: files[thread.id] ?? [] }
+    if (!message.text && message.attachments.length === 0) return
     setDrafts((d) => ({ ...d, [thread.id]: "" }))
-    if (running) setQueued((q) => ({ ...q, [thread.id]: text }))
-    else deliver(thread.id, text)
+    setFiles((f) => ({ ...f, [thread.id]: undefined }))
+    if (running) setQueued((q) => ({ ...q, [thread.id]: message }))
+    else deliver(thread.id, message)
   }
 
   // Send queued messages once their answer finishes, even for threads in the background.
@@ -97,12 +127,12 @@ export function App() {
     // Deferred so the effect never sets state synchronously; the cleanup
     // guarantees one send even if dependencies change in between.
     const timer = setTimeout(() => {
-      for (const [id, text] of Object.entries(queued)) {
+      for (const [id, message] of Object.entries(queued)) {
         const target = state.threads[id]
-        if (text === undefined || !target || isRunning(target)) continue
+        if (!message || !target || isRunning(target)) continue
         if (target.status === "open" && target.messages.at(-1)?.status === "done") {
           setQueued((q) => ({ ...q, [id]: undefined }))
-          deliver(id, text)
+          deliver(id, message)
         } else {
           unqueue(id)
         }
@@ -230,10 +260,12 @@ export function App() {
             </div>
             <Messages
               key={thread.id}
+              threadId={thread.id}
               messages={thread.messages}
               activity={state.activity[thread.id]}
               blocked={approvals.length > 0}
-              queued={queued[thread.id]}
+              queued={queued[thread.id]?.text}
+              queuedFiles={queued[thread.id]?.attachments}
               onCancelQueued={() => unqueue(thread.id)}
             />
             <Approvals
@@ -242,6 +274,17 @@ export function App() {
             />
             {thread.status === "open" ? (
               <Composer
+                key={thread.id}
+                threadId={thread.id}
+                provider={thread.provider}
+                cwd={thread.cwd}
+                attachments={files[thread.id] ?? []}
+                uploading={uploading[thread.id] ?? 0}
+                onFiles={(picked) => addFiles(thread.id, picked)}
+                onRemoveFile={(fileId) =>
+                  setFiles((f) => ({ ...f, [thread.id]: f[thread.id]?.filter((a) => a.id !== fileId) }))
+                }
+                onError={report}
                 value={drafts[thread.id] ?? ""}
                 running={running}
                 hasQueued={queued[thread.id] !== undefined}

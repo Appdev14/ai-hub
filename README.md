@@ -13,6 +13,19 @@ npm start
 
 Server vypíše odkaz s tokenem (`http://127.0.0.1:4317/api/login?token=…`). Otevři ho jednou, prohlížeč si token zapamatuje.
 
+### Electron
+
+```sh
+npm run electron
+```
+
+Okno nad stejným serverem (běžící použije, jinak ho spustí). Zatím jen vývojové spuštění, bez balíčkování. Ubuntu navíc chce jednou nastavit sandbox:
+
+```sh
+sudo chown root:root node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+```
+
 Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web`. Kontrola: `npm run check`.
 
 ## Co umí
@@ -23,6 +36,9 @@ Vývoj ve dvou terminálech: `npm run dev:server` a `npm run dev:web`. Kontrola:
 - Průběžný text, volání nástrojů s výstupem, stav, časomíra a tokeny.
 - Přerušení tlačítkem nebo `Esc` ukončí CLI i běžící příkaz. Konverzace pak pokračuje v téže session.
 - Fronta zprávy během odpovědi, otevřené a uzavřené thready, nastavení.
+- `/` otevře nabídku příkazů (šipky, `Tab`/`Enter`, `Esc`). Claude: vše, co hlásí CLI. Codex: tvoje skilly, `/compact` a `/review`.
+- Přílohy: tlačítko, přetažení nebo vložení ze schránky, 10 souborů po 20 MB.
+- Hledání v otevřených i uzavřených chatech (`Ctrl+K`), bez ohledu na diakritiku.
 
 ## Oprávnění
 
@@ -49,7 +65,9 @@ Server umí spustit na počítači cokoli. Poslouchá jen na `127.0.0.1`, vyžad
 
 ## Omezení prototypu
 
-- Slash příkazy, přílohy a obrázky v UI nejsou.
+- Příkazy Claude Code, které fungují jen v interaktivním terminálu, v nabídce nejsou nebo nic neudělají.
+- Nahrané, ale neodeslané přílohy zůstanou na disku do smazání chatu.
+- Pokud Codex hlásí `bwrap: loopback: Failed RTM_NEWADDR`, jeho sandbox blokuje AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). Týká se to i Codexu v terminálu.
 - Příkazy spuštěné na pozadí neběží dál po skončení tahu.
 - Fronta zpráv žije jen v otevřené kartě prohlížeče.
 - Oxlint je připnutý na 1.94.0, novější binárky padají na procesorech bez AVX2.

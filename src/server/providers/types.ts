@@ -1,4 +1,15 @@
-import type { Approval, Decision, PermissionMode, ProviderInfo, ToolPart, Usage } from "../../shared/schema.ts"
+import type {
+  Approval,
+  Attachment,
+  CommandInfo,
+  Decision,
+  PermissionMode,
+  ProviderInfo,
+  ToolPart,
+  Usage
+} from "../../shared/schema.ts"
+
+export type StoredFile = Attachment & { readonly path: string }
 
 export type ProviderEvent =
   | { readonly type: "session"; readonly id: string }
@@ -20,6 +31,8 @@ export type ApprovalRequest = Omit<Approval, "id"> & {
 export interface TurnRequest {
   readonly model: string
   readonly prompt: string
+  /** Files attached to this message, already saved to disk. */
+  readonly files: ReadonlyArray<StoredFile>
   /** Extra instructions on top of the CLI's own system prompt. */
   readonly instructions: string
   readonly resume: string | undefined
@@ -34,4 +47,6 @@ export interface TurnRequest {
 export interface Provider {
   readonly info: ProviderInfo
   readonly run: (request: TurnRequest) => Promise<void>
+  /** Slash commands available in the given folder. */
+  readonly commands: (cwd: string) => Promise<ReadonlyArray<CommandInfo>>
 }

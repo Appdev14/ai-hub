@@ -3,22 +3,26 @@ import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, resolve } from "node:path"
 import { Cause, Context, Data, Effect, Exit, FiberMap, Layer, PubSub, Semaphore, Stream } from "effect"
-import type {
-  Approval,
-  Decision,
-  Message,
-  ProviderId,
-  ProviderInfo,
-  ServerEvent,
-  SessionRef,
-  Settings,
-  Thread,
-  Usage,
-  UpdateThreadBody
+import {
+  type Approval,
+  type Attachment,
+  type CommandInfo,
+  type Decision,
+  type Message,
+  type ProviderId,
+  type ProviderInfo,
+  type ServerEvent,
+  type SessionRef,
+  type Settings,
+  type Thread,
+  type Usage,
+  type UpdateThreadBody
 } from "../shared/schema.ts"
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
+import { attachmentFiles } from "./attachments.ts"
 import { buildPrompt, titleFrom } from "./prompt.ts"
 import { Providers } from "./providers/index.ts"
-import type { ApprovalRequest, ProviderEvent, TurnRequest } from "./providers/types.ts"
+import type { ApprovalRequest, ProviderEvent, StoredFile, TurnRequest } from "./providers/types.ts"
 import { Store } from "./store.ts"
 import { answerBuilder, type PartChange } from "./turn.ts"
 
@@ -34,7 +38,10 @@ export class Chat extends Context.Service<Chat, {
   readonly createThread: (provider: ProviderId, model: string) => ChatEffect<Thread>
   readonly updateThread: (id: string, patch: UpdateThreadBody) => ChatEffect
   readonly deleteThread: (id: string) => ChatEffect
-  readonly send: (id: string, text: string) => ChatEffect
+  readonly send: (id: string, text: string, attachments: ReadonlyArray<string>) => ChatEffect
+  readonly upload: (id: string, name: string, data: string) => ChatEffect<Attachment>
+  readonly attachment: (id: string, attachmentId: string) => ChatEffect<StoredFile>
+  readonly commands: (provider: ProviderId, cwd: string) => ChatEffect<ReadonlyArray<CommandInfo>>
   readonly interrupt: (id: string) => ChatEffect
   readonly decide: (threadId: string, approvalId: string, decision: Decision) => ChatEffect
   readonly updateSettings: (settings: Settings) => ChatEffect
@@ -71,6 +78,16 @@ export const ChatLive = Layer.effect(
     const waiting = new Map<string, Waiting>()
     /** "Allow for this chat" choices; kept in memory only. */
     const remembered = new Map<string, Set<string>>()
+
+    const files = attachmentFiles(store.dataDir)
+    const commandCache = new Map<string, { at: number; list: Promise<ReadonlyArray<CommandInfo>> }>()
+    const requireFile = (threadId: string, id: string): ChatEffect<StoredFile> =>
+      Effect.suspend(() => {
+        const file = files.find(threadId, id)
+        return file
+          ? Effect.succeed(file)
+          : Effect.fail(new ChatError({ status: 404, message: "Příloha neexistuje" }))
+      })
 
     const emit = (event: ServerEvent) => void PubSub.publishUnsafe(hub, event)
     const publish = (event: ServerEvent) => Effect.sync(() => emit(event))
@@ -132,7 +149,13 @@ export const ChatLive = Layer.effect(
       })
     }
 
-    const runTurn = (thread: Thread, reply: Message, prompt: string, resume: string | undefined) => {
+    const runTurn = (
+      thread: Thread,
+      reply: Message,
+      prompt: string,
+      attached: ReadonlyArray<StoredFile>,
+      resume: string | undefined
+    ) => {
       const answer = answerBuilder()
       let sessionId = resume
       let usage: Usage | undefined
@@ -189,6 +212,7 @@ export const ChatLive = Layer.effect(
         const request: TurnRequest = {
           model: thread.model,
           prompt,
+          files: attached,
           instructions: store.settings().systemPrompt,
           resume,
           cwd: thread.cwd,
@@ -242,10 +266,16 @@ export const ChatLive = Layer.effect(
       return provider.pipe(Effect.onExit(finish), Effect.ignore)
     }
 
-    const send = (id: string, text: string) =>
+    const send = (id: string, text: string, attachmentIds: ReadonlyArray<string>) =>
       Effect.gen(function*() {
         const thread = yield* requireThread(id)
-        if (text.trim() === "") return yield* new ChatError({ status: 400, message: "Prázdná zpráva" })
+        if (text.trim() === "" && attachmentIds.length === 0) {
+          return yield* new ChatError({ status: 400, message: "Prázdná zpráva" })
+        }
+        if (attachmentIds.length > MAX_ATTACHMENTS) {
+          return yield* new ChatError({ status: 400, message: `Nejvýš ${MAX_ATTACHMENTS} příloh` })
+        }
+        const attached = yield* Effect.forEach(attachmentIds, (fileId) => requireFile(thread.id, fileId))
         if (thread.status === "closed") {
           return yield* new ChatError({ status: 409, message: "Thread je uzavřený" })
         }
@@ -260,9 +290,20 @@ export const ChatLive = Layer.effect(
 
         const session = thread.session
         const resume = session?.provider === thread.provider && session.cwd === thread.cwd ? session.id : undefined
-        const prompt = resume ? text : buildPrompt(thread.messages, text)
+        const prompt = resume
+          ? text
+          : buildPrompt(thread.messages, text, (a) => files.find(id, a.id)?.path ?? a.name)
         const now = Date.now()
-        const question: Message = { id: randomUUID(), role: "user", text, createdAt: now, status: "done" }
+        const question: Message = {
+          id: randomUUID(),
+          role: "user",
+          text,
+          createdAt: now,
+          status: "done",
+          ...(attached.length > 0
+            ? { attachments: attached.map(({ path: _path, ...attachment }) => attachment) }
+            : {})
+        }
         const reply: Message = {
           id: randomUUID(),
           role: "assistant",
@@ -275,7 +316,7 @@ export const ChatLive = Layer.effect(
         }
         const next: Thread = {
           ...thread,
-          title: thread.messages.length === 0 ? titleFrom(text) : thread.title,
+          title: thread.messages.length === 0 ? titleFrom(text || (attached[0]?.name ?? "")) : thread.title,
           updatedAt: now,
           messages: [...thread.messages, question, reply]
         }
@@ -283,7 +324,7 @@ export const ChatLive = Layer.effect(
         yield* publish({ type: "activity", threadId: id, activity: "waiting" })
         yield* store.save
         // startImmediately: the exit handler is installed before anyone can interrupt.
-        yield* FiberMap.run(running, id, runTurn(next, reply, prompt, resume), { startImmediately: true })
+        yield* FiberMap.run(running, id, runTurn(next, reply, prompt, attached, resume), { startImmediately: true })
       })
 
     // Removing the fiber interrupts it, which stops the CLI.
@@ -364,12 +405,45 @@ export const ChatLive = Layer.effect(
             yield* stop(id)
             remembered.delete(id)
             store.deleteThread(id)
+            files.removeThread(id)
             yield* publish({ type: "deleted", threadId: id })
             yield* store.save
           })
         ),
 
-      send: (id, text) => lock.withPermit(send(id, text)),
+      send: (id, text, attachments) => lock.withPermit(send(id, text, attachments)),
+
+      upload: (id, name, data) =>
+        Effect.gen(function*() {
+          yield* requireThread(id)
+          const bytes = Buffer.from(data, "base64")
+          if (bytes.length === 0 || bytes.length > MAX_ATTACHMENT_BYTES) {
+            return yield* new ChatError({ status: 400, message: `Soubor ${name} je prázdný nebo větší než 20 MB` })
+          }
+          return files.save(id, name, bytes)
+        }),
+
+      attachment: (id, attachmentId) => Effect.andThen(requireThread(id), requireFile(id, attachmentId)),
+
+      // Listing starts a CLI process, so the result is reused for a minute.
+      commands: (provider, cwd) =>
+        Effect.gen(function*() {
+          const folder = yield* directory(cwd)
+          const key = `${provider}\n${folder}`
+          let cached = commandCache.get(key)
+          if (!cached || Date.now() - cached.at > 60_000) {
+            cached = { at: Date.now(), list: providers[provider].commands(folder) }
+            commandCache.set(key, cached)
+          }
+          const list = cached.list
+          return yield* Effect.tryPromise({
+            try: () => list,
+            catch: (error) => {
+              commandCache.delete(key)
+              return new ChatError({ status: 409, message: `Příkazy se nepodařilo načíst: ${String(error)}` })
+            }
+          })
+        }),
 
       interrupt: (id) => lock.withPermit(Effect.andThen(requireThread(id), stop(id))),
 

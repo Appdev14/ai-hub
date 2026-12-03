@@ -1,7 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import type { Activity, Message, Part, ToolPart } from "../shared/schema.ts"
+import type { Activity, Attachment, Message, Part, ToolPart } from "../shared/schema.ts"
+import { AttachmentList } from "./AttachmentList.tsx"
 import { formatDuration, formatTokens } from "./format.ts"
 
 const components: Components = {
@@ -68,16 +69,23 @@ function LiveTimer({ since }: { readonly since: number }) {
 }
 
 const MessageView = memo(function MessageView({
+  threadId,
   message,
   activity,
   blocked
 }: {
+  readonly threadId: string
   readonly message: Message
   readonly activity: Activity | undefined
   readonly blocked: boolean
 }) {
   if (message.role === "user") {
-    return <article className="message user">{message.text}</article>
+    return (
+      <article className="message user">
+        <AttachmentList threadId={threadId} attachments={message.attachments ?? []} />
+        {message.text}
+      </article>
+    )
   }
   const streaming = message.status === "streaming"
   return (
@@ -104,7 +112,8 @@ const MessageView = memo(function MessageView({
             {message.durationMs !== undefined && <span>{formatDuration(message.durationMs)}</span>}
           </>
         )}
-        {message.usage && (
+        {/* Local commands like /context never call the model. */}
+        {message.usage && message.usage.input + message.usage.output > 0 && (
           <span title={`z toho z cache: ${formatTokens(message.usage.cached)}`}>
             ↑ {formatTokens(message.usage.input)}
             {/* The CLI only reports a final output count for finished answers. */}
@@ -117,6 +126,8 @@ const MessageView = memo(function MessageView({
 })
 
 interface Props {
+  readonly threadId: string
+  readonly queuedFiles: ReadonlyArray<Attachment> | undefined
   readonly messages: ReadonlyArray<Message>
   readonly activity: Activity | undefined
   /** The agent is waiting for a permission decision. */
@@ -125,7 +136,7 @@ interface Props {
   readonly onCancelQueued: () => void
 }
 
-export function Messages({ messages, activity, blocked, queued, onCancelQueued }: Props) {
+export function Messages({ threadId, queuedFiles, messages, activity, blocked, queued, onCancelQueued }: Props) {
   const box = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const count = messages.length
@@ -157,6 +168,7 @@ export function Messages({ messages, activity, blocked, queued, onCancelQueued }
         {count === 0 && <p className="empty">Napiš první zprávu.</p>}
         {messages.map((message) => (
           <MessageView
+            threadId={threadId}
             key={message.id}
             message={message}
             activity={message.status === "streaming" ? activity : undefined}
@@ -165,6 +177,7 @@ export function Messages({ messages, activity, blocked, queued, onCancelQueued }
         ))}
         {queued !== undefined && (
           <article className="message user queued">
+            <AttachmentList threadId={threadId} attachments={queuedFiles ?? []} />
             {queued}
             <footer>
               <span>čeká na odeslání po dokončení odpovědi</span>

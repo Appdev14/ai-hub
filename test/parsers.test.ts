@@ -1,6 +1,10 @@
 import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
+import { safeName } from "../src/server/attachments.ts"
 import { reject } from "../src/server/guard.ts"
+import { slashCommand } from "../src/server/providers/util.ts"
+import { matchCommands } from "../src/web/CommandMenu.tsx"
+import { searchThreads } from "../src/web/search.ts"
 import { buildPrompt } from "../src/server/prompt.ts"
 import { claudeMapper } from "../src/server/providers/claude.ts"
 import { answerServerRequest, codexTool } from "../src/server/providers/codex.ts"
@@ -29,6 +33,7 @@ const thread: Thread = {
 const turn = (asked: Array<ApprovalRequest>, behavior: "allow" | "deny"): TurnRequest => ({
   model: "default",
   prompt: "",
+  files: [],
   instructions: "",
   resume: undefined,
   cwd: "/tmp",
@@ -175,5 +180,52 @@ describe("data from the chat-only version", () => {
     const { settings, threads } = migrate(Schema.decodeUnknownSync(AppData)(old))
     expect(settings).toMatchObject({ systemPrompt: "", defaultMode: "ask", theme: "dark" })
     expect(threads[0]).toMatchObject({ mode: "ask", cwd: settings.defaultCwd })
+  })
+})
+
+const command = (name: string) => ({ name, description: "", argumentHint: "" })
+
+describe("slash commands", () => {
+  it("recognises a command but not an ordinary path", () => {
+    expect(slashCommand("/review auth only")).toEqual({ name: "review", args: "auth only" })
+    expect(slashCommand("/home/me/file is broken")).toBeUndefined()
+    expect(buildPrompt([{ id: "1", role: "user", text: "x", createdAt: 0, status: "done" }], "/compact")).toBe("/compact")
+  })
+
+  it("puts prefix matches first", () => {
+    const found = matchCommands([command("uncompact"), command("compact"), command("review")], "comp")
+    expect(found.map((c) => c.name)).toEqual(["compact", "uncompact"])
+  })
+
+  it("shows output of local commands that is never streamed", () => {
+    const map = claudeMapper()
+    const message = { type: "assistant", message: { id: "x", content: [{ type: "text", text: "## Context" }] } }
+    expect(map(message)).toEqual([{ type: "delta", block: "x:0", text: "## Context" }])
+  })
+})
+
+describe("compaction", () => {
+  it("does not repeat messages the CLI replays afterwards", () => {
+    const map = claudeMapper()
+    map({ type: "system", subtype: "compact_boundary" })
+    expect(map({ type: "assistant", message: { id: "old", content: [{ type: "text", text: "again" }] } })).toEqual([])
+  })
+})
+
+describe("search", () => {
+  it("ignores case and diacritics and looks inside messages", () => {
+    const base = { ...thread, title: "Nový chat", messages: [{ ...thread.messages[0]!, text: "Řešíme žluťoučkého koně" }] }
+    expect(searchThreads([base], "zlutoucky")).toHaveLength(0)
+    expect(searchThreads([base], "ZLUTOUCK kone")[0]?.snippet).toContain("žluťoučkého")
+    expect(searchThreads([base], "novy")[0]?.snippet).toBeUndefined()
+  })
+})
+
+describe("attachment names", () => {
+  it("cannot leave their folder", () => {
+    expect(safeName("../../etc/passwd")).toBe("passwd")
+    expect(safeName("..\\..\\a b.png")).toBe("a b.png")
+    expect(safeName(".bashrc")).toBe("bashrc")
+    expect(safeName("..")).toBe("soubor")
   })
 })
