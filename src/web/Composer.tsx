@@ -3,7 +3,7 @@ import type { Attachment, IssueRef, ProviderId, Settings } from "../shared/schem
 import { AttachmentList } from "./AttachmentList.tsx"
 import { Icon } from "./Icon.tsx"
 import { SuggestMenu, type Suggestion } from "./SuggestMenu.tsx"
-import { issueTrigger, matchCommands, matchIssues, slashTrigger, splitMentions } from "./triggers.ts"
+import { issueTrigger, matchCommands, matchIssues, replaceSlashCommand, slashTrigger, splitMentions } from "./triggers.ts"
 import { useCommands } from "./useCommands.ts"
 import { useIssues } from "./useIssues.ts"
 
@@ -110,15 +110,12 @@ export function Composer({
   const pick = (key: string) => {
     setSelected(0)
     if (commandOpen && slash) {
-      const inserted = "/" + key + " "
-      const suffix = value.slice(caret).replace(/^ /, "")
-      const nextValue = value.slice(0, slash.start) + inserted + suffix
-      onChange(nextValue)
-      const next = slash.start + inserted.length
-      setCaret(next)
+      const completed = replaceSlashCommand(value, slash.start, caret, key)
+      onChange(completed.value)
+      setCaret(completed.caret)
       setDismissed(undefined)
       // The controlled value is applied first, then the caret can move behind the reference.
-      requestAnimationFrame(() => inputRef.current?.setSelectionRange(next, next))
+      requestAnimationFrame(() => inputRef.current?.setSelectionRange(completed.caret, completed.caret))
     } else {
       const issue = issueMatches.find((i) => String(i.number) === key)
       if (!issue || !hash) return
