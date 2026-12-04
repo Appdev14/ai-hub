@@ -16,13 +16,18 @@ export const matches = (query: string, ...texts: ReadonlyArray<string>): boolean
 }
 
 /** Every word must appear somewhere in the title, the folder path or the messages. */
-export const searchThreads = (threads: ReadonlyArray<Thread>, query: string): ReadonlyArray<Hit> => {
+export const searchThreads = (
+  threads: ReadonlyArray<Thread>,
+  query: string,
+  /** Extra text a thread is found by, e.g. its project name. */
+  label: (thread: Thread) => string = () => ""
+): ReadonlyArray<Hit> => {
   const words = fold(query).split(/\s+/).filter(Boolean)
   if (words.length === 0) return threads.map((thread) => ({ thread }))
   return threads.flatMap((thread): ReadonlyArray<Hit> => {
     const texts = thread.messages.flatMap((m) => [m.text, ...(m.attachments ?? []).map((a) => a.name)])
-    if (!matches(query, thread.title, thread.cwd, ...texts)) return []
-    const title = fold([thread.title, thread.cwd].join("\n"))
+    if (!matches(query, thread.title, thread.cwd, label(thread), ...texts)) return []
+    const title = fold([thread.title, thread.cwd, label(thread)].join("\n"))
     if (words.every((word) => title.includes(word))) return [{ thread }]
     for (const text of texts) {
       // Precomposed Czech letters fold one to one, so positions line up with the original.

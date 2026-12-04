@@ -1,11 +1,9 @@
-import { homedir } from "node:os"
 import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import { safeName } from "../src/server/attachments.ts"
 import { reject } from "../src/server/guard.ts"
 import { slashCommand } from "../src/server/providers/util.ts"
 import { parseIssues } from "../src/server/folders.ts"
-import { transcriptMessages } from "../src/server/history.ts"
 import { previewKind } from "../src/shared/files.ts"
 import { issueTrigger, matchCommands, matchIssues, mentioned, splitMentions } from "../src/web/triggers.ts"
 import { searchThreads } from "../src/web/search.ts"
@@ -14,14 +12,14 @@ import { claudeMapper } from "../src/server/providers/claude.ts"
 import { answerServerRequest, codexTool } from "../src/server/providers/codex.ts"
 import type { ApprovalRequest, TurnRequest } from "../src/server/providers/types.ts"
 import { answerBuilder } from "../src/server/turn.ts"
-import { migrate, recover } from "../src/server/store.ts"
+import { salvageSettings, recover } from "../src/server/store.ts"
+import { workspaceName } from "../src/server/chat.ts"
 import { initialState, reducer } from "../src/web/state.ts"
 import { AppData, type Thread } from "../src/shared/schema.ts"
 
 const thread: Thread = {
   id: "t",
   title: "x",
-  status: "open",
   provider: "demo",
   model: "demo-fast",
   cwd: "/tmp",
@@ -160,20 +158,10 @@ describe("history", () => {
   })
 })
 
-describe("data from the chat-only version", () => {
-  it("loads old threads and drops the old default system prompt", () => {
-    const old = {
-      threads: [{
-        id: "t",
-        title: "x",
-        status: "open",
-        provider: "claude",
-        model: "sonnet",
-        createdAt: 0,
-        updatedAt: 0,
-        session: { provider: "claude", id: "s", totals: { input: 1, cached: 0, output: 1 } },
-        messages: [{ id: "m", role: "assistant", text: "ahoj", createdAt: 0, status: "done" }]
-      }],
+describe("data from older versions", () => {
+  it("keeps the user's settings, drops the old default system prompt and ignores the rest", () => {
+    const old = JSON.stringify({
+      threads: [{ id: "t", title: "x", status: "open" }],
       settings: {
         defaultProvider: "claude",
         defaultModel: "sonnet",
@@ -181,12 +169,23 @@ describe("data from the chat-only version", () => {
         sendKey: "enter",
         theme: "dark"
       }
-    }
-    const { projects, settings, threads } = migrate(Schema.decodeUnknownSync(AppData)(old))
-    expect(settings).toMatchObject({ systemPrompt: "", defaultMode: "ask", theme: "dark" })
-    expect(threads[0]).toMatchObject({ mode: "ask", cwd: homedir() })
-    // Old threads get a folder so they stay reachable in the sidebar.
-    expect(projects.map((p) => p.path)).toEqual([homedir()])
+    })
+    expect(salvageSettings(old)).toMatchObject({ systemPrompt: "", defaultMode: "ask", theme: "dark", defaultModel: "sonnet" })
+    expect(salvageSettings("not json")).toMatchObject({ theme: "system" })
+  })
+
+  it("reads only the current shape", () => {
+    const decode = Schema.decodeUnknownSync(AppData)
+    expect(() => decode({ threads: [], settings: {} })).toThrow()
+    expect(decode({ version: 2, threads: [], projects: [], settings: salvageSettings("{}") }).version).toBe(2)
+  })
+})
+
+describe("thread folders", () => {
+  it("names a project-less folder after the date, the first words and the id", () => {
+    expect(workspaceName("abcd1234-ffff", "Oprav stránkování v Quick Create!", new Date(2026, 11, 4)))
+      .toBe("2026-12-04-oprav-strankovani-v-quick-create-abcd1234")
+    expect(workspaceName("abcd1234-ffff", "", new Date(2026, 0, 9))).toBe("2026-01-09-abcd1234")
   })
 })
 
@@ -266,33 +265,5 @@ describe("previews", () => {
   it("chooses a renderer by file name", () => {
     expect(["a.PNG", "a.pdf", "a.docx", "a.ts", "Makefile", "a.zip"].map(previewKind))
       .toEqual(["image", "pdf", "office", "text", "text", "none"])
-  })
-})
-
-const entry = (type: "user" | "assistant", message: unknown, at: string) =>
-  ({ type, uuid: at, session_id: "s", message, parent_tool_use_id: null, timestamp: at }) as never
-
-describe("Claude history", () => {
-  it("merges one answer, pairs tool results and drops CLI noise", () => {
-    const usage = { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3 }
-    const messages = transcriptMessages([
-      entry("user", { content: "<system-reminder>x</system-reminder>Ahoj\n\nAttached files (open them to see their content):\n- /a" }, "2026-01-01T10:00:00Z"),
-      entry("assistant", { id: "a", model: "m", usage, content: [{ type: "thinking" }] }, "2026-01-01T10:00:01Z"),
-      entry("assistant", {
-        id: "a",
-        model: "m",
-        usage,
-        content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: "ls" } }]
-      }, "2026-01-01T10:00:02Z"),
-      entry("user", { content: [{ type: "tool_result", tool_use_id: "t", content: "out" }] }, "2026-01-01T10:00:03Z"),
-      entry("user", { content: "<task-notification>done</task-notification>" }, "2026-01-01T10:00:03Z"),
-      entry("assistant", { id: "b", model: "m", usage, content: [{ type: "text", text: "Hotovo" }] }, "2026-01-01T10:00:05Z"),
-      entry("user", { content: "<command-name>/compact</command-name>" }, "2026-01-01T10:01:00Z")
-    ], 0)
-    expect(messages.map((m) => [m.role, m.text])).toEqual([["user", "Ahoj"], ["assistant", "Hotovo"], ["user", "/compact"]])
-    expect(messages[1]?.parts?.[0]).toMatchObject({ type: "tool", status: "done", output: "out" })
-    // The repeated entry of call "a" is counted once.
-    expect(messages[1]?.usage?.output).toBe(6)
-    expect(messages[1]?.durationMs).toBe(4000)
   })
 })

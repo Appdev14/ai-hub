@@ -1,17 +1,17 @@
 import { randomUUID } from "node:crypto"
-import { statSync } from "node:fs"
+import { existsSync, mkdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, resolve } from "node:path"
+import { basename, isAbsolute, join, resolve } from "node:path"
 import { Cause, Context, Data, Effect, Exit, FiberMap, Layer, PubSub, Semaphore, Stream } from "effect"
 import {
   type Approval,
   type Attachment,
   type CommandInfo,
   type FolderListing,
-  type HistorySession,
   type IssueList,
   type IssueRef,
   type Project,
+  type ProjectInfo,
   type Decision,
   type Message,
   type ProviderId,
@@ -21,12 +21,13 @@ import {
   type Settings,
   type Thread,
   type Usage,
+  type UpdateProjectBody,
   type UpdateThreadBody
 } from "../shared/schema.ts"
+import { isDraft, organize, resume as resumeThread, wake } from "../shared/threads.ts"
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "../shared/limits.ts"
 import { attachmentFiles } from "./attachments.ts"
 import { listFolders, listIssues } from "./folders.ts"
-import { listHistory, readTranscript } from "./history.ts"
 import { previewPdf } from "./preview.ts"
 import { buildPrompt, titleFrom, withIssues } from "./prompt.ts"
 import { Providers } from "./providers/index.ts"
@@ -43,10 +44,9 @@ type ChatEffect<A = void> = Effect.Effect<A, ChatError>
 
 export class Chat extends Context.Service<Chat, {
   readonly events: Stream.Stream<ServerEvent>
-  readonly createThread: (projectId: string, provider: ProviderId, model: string) => ChatEffect<Thread>
-  readonly history: () => ChatEffect<ReadonlyArray<HistorySession>>
-  readonly openHistory: (sessionId: string) => ChatEffect<Thread>
+  readonly createThread: (projectId: string | undefined, provider: ProviderId, model: string) => ChatEffect<Thread>
   readonly createProject: (path: string) => ChatEffect<Project>
+  readonly updateProject: (id: string, patch: UpdateProjectBody) => ChatEffect
   readonly removeProject: (id: string) => ChatEffect
   readonly folders: (path: string, hidden: boolean) => ChatEffect<FolderListing>
   readonly issues: (cwd: string) => ChatEffect<IssueList>
@@ -86,6 +86,18 @@ const directory = (input: string): ChatEffect<string> =>
     return Effect.fail(new ChatError({ status: 400, message: `Složka neexistuje: ${input}` }))
   })
 
+/** Folder name for a thread without a project: date, first words of the message, short id. */
+const ensureDir = (path: string) => void mkdirSync(path, { recursive: true, mode: 0o700 })
+
+export const workspaceName = (id: string, text: string, now: Date): string => {
+  const words = text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(/[a-z0-9]+/g) ?? []
+  const slug = words.slice(0, 5).join("-").slice(0, 40)
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-")
+  return [date, slug, id.slice(0, 8)].filter(Boolean).join("-")
+}
+
+const folderLabel = (path: string) => basename(path) || path
+
 export const ChatLive = Layer.effect(
   Chat,
   Effect.gen(function*() {
@@ -120,6 +132,15 @@ export const ChatLive = Layer.effect(
     const publishApprovals = (threadId: string) =>
       emit({ type: "approvals", threadId, approvals: approvalsFor(threadId) })
 
+    /** A snoozed thread whose agent needs the user does not stay asleep. */
+    const wakeEarly = (threadId: string) => {
+      const thread = store.thread(threadId)
+      if (!thread || thread.snoozedUntil === undefined) return
+      const woken = wake(thread, Date.now())
+      store.putThread(woken)
+      emit({ type: "thread", thread: woken })
+    }
+
     const ask = (threadId: string, signal: AbortSignal) => (request: ApprovalRequest): Promise<Decision> => {
       const { rememberKey, ...shown } = request
       if (signal.aborted) return Promise.resolve({ behavior: "deny" })
@@ -137,6 +158,7 @@ export const ChatLive = Layer.effect(
         const onAbort = () => finish({ behavior: "deny" })
         signal.addEventListener("abort", onAbort, { once: true })
         waiting.set(id, { threadId, approval: { id, ...shown }, rememberKey, resolve: finish })
+        wakeEarly(threadId)
         publishApprovals(threadId)
       })
     }
@@ -165,30 +187,29 @@ export const ChatLive = Layer.effect(
     const supportsEffort = (provider: ProviderId, model: string, effort: string) =>
       providers[provider].info.models.some((m) => m.id === model && m.efforts.includes(effort))
 
-    const addProject = (path: string) =>
-      Effect.gen(function*() {
-        const existing = store.projects().find((p) => p.path === path)
-        if (existing) return existing
-        const project: Project = { id: randomUUID(), path, createdAt: Date.now() }
-        store.putProjects([...store.projects(), project])
-        yield* publish({ type: "projects", projects: store.projects() })
+    const threadsDir = join(store.dataDir, "threads")
+
+    const projectInfos = (): ReadonlyArray<ProjectInfo> =>
+      store.projects().map((p) => ({ ...p, missing: !existsSync(p.path) }))
+    /** What the clients were last told, so the timer only speaks up when a folder appears or vanishes. */
+    let announced = ""
+    const publishProjects = () => {
+      const infos = projectInfos()
+      announced = JSON.stringify(infos.map((p) => p.missing))
+      emit({ type: "projects", projects: infos })
+    }
+
+    const requireProject = (id: string): ChatEffect<Project> =>
+      Effect.suspend(() => {
+        const project = store.projects().find((p) => p.id === id)
         return project
+          ? Effect.succeed(project)
+          : Effect.fail(new ChatError({ status: 404, message: "Projekt neexistuje" }))
       })
-
-    const linked = (sessionId: string) =>
-      store.threads().find((t) => t.session?.provider === "claude" && t.session.id === sessionId)
-
-    const claudeSessions = Effect.tryPromise({
-      try: () => listHistory(),
-      catch: (error) => new ChatError({ status: 409, message: `Historii Claude se nepodařilo načíst: ${String(error)}` })
-    })
 
     const removeThread = (id: string) =>
       Effect.gen(function*() {
         yield* stop(id)
-        // Claude keeps its transcript; without this a deleted thread would come back in History.
-        const session = store.thread(id)?.session
-        if (session?.provider === "claude") store.hide(session.id)
         remembered.delete(id)
         store.deleteThread(id)
         files.removeThread(id)
@@ -227,8 +248,6 @@ export const ChatLive = Layer.effect(
         switch (event.type) {
           case "session":
             sessionId = event.id
-            // This thread represents the session, so History must not list it again.
-            if (thread.provider === "claude") store.hide(event.id)
             break
           case "activity":
             emit({ type: "activity", threadId: thread.id, activity: event.activity })
@@ -316,7 +335,9 @@ export const ChatLive = Layer.effect(
           const session: SessionRef | undefined = status !== "error" && sessionId
             ? { provider: thread.provider, id: sessionId, cwd: thread.cwd }
             : undefined
-          return putThread({ ...rest, updatedAt: Date.now(), ...(session ? { session } : {}) }).pipe(
+          const now = Date.now()
+          const finished = { ...rest, updatedAt: now, returnedAt: now, ...(session ? { session } : {}) }
+          return putThread(status === "error" ? wake(finished, now) : finished).pipe(
             Effect.andThen(store.save)
           )
         })
@@ -331,7 +352,7 @@ export const ChatLive = Layer.effect(
       issues: ReadonlyArray<IssueRef>
     ) =>
       Effect.gen(function*() {
-        const thread = yield* requireThread(id)
+        let thread = yield* requireThread(id)
         if (text.trim() === "" && attachmentIds.length === 0) {
           return yield* new ChatError({ status: 400, message: "Prázdná zpráva" })
         }
@@ -339,9 +360,6 @@ export const ChatLive = Layer.effect(
           return yield* new ChatError({ status: 400, message: `Nejvýš ${MAX_ATTACHMENTS} příloh` })
         }
         const attached = yield* Effect.forEach(attachmentIds, (fileId) => requireFile(thread.id, fileId))
-        if (thread.status === "closed") {
-          return yield* new ChatError({ status: 409, message: "Thread je uzavřený" })
-        }
         if (yield* FiberMap.has(running, id)) {
           return yield* new ChatError({ status: 409, message: "AI ještě odpovídá" })
         }
@@ -349,6 +367,19 @@ export const ChatLive = Layer.effect(
           return yield* new ChatError({ status: 409, message: `CLI pro ${thread.provider} není dostupné` })
         }
         yield* requireModel(thread.provider, thread.model)
+        const project = thread.projectId ? store.projects().find((p) => p.id === thread.projectId) : undefined
+        if (thread.projectId && !project) {
+          return yield* new ChatError({ status: 409, message: "Projekt threadu už neexistuje" })
+        }
+        if (project && !existsSync(project.path)) {
+          return yield* new ChatError({ status: 409, message: `Adresář nenalezen: ${project.path}` })
+        }
+        // A thread without a project gets its own folder with the first message.
+        if (!thread.projectId && isDraft(thread)) {
+          const own = join(threadsDir, workspaceName(thread.id, text || (attached[0]?.name ?? ""), new Date()))
+          ensureDir(own)
+          thread = { ...thread, cwd: own }
+        }
         yield* directory(thread.cwd)
 
         const session = thread.session
@@ -381,7 +412,7 @@ export const ChatLive = Layer.effect(
           ...(thread.effort ? { effort: thread.effort } : {})
         }
         const next: Thread = {
-          ...thread,
+          ...resumeThread(thread, now),
           title: thread.messages.length === 0 ? titleFrom(text || (attached[0]?.name ?? "")) : thread.title,
           updatedAt: now,
           messages: [...thread.messages, question, reply]
@@ -393,6 +424,17 @@ export const ChatLive = Layer.effect(
         yield* FiberMap.run(running, id, runTurn(next, reply, prompt, attached, resume), { startImmediately: true })
       })
 
+    /** Wakes snoozes that ran out and tells clients when a project folder appears or vanishes. */
+    const tick = Effect.gen(function*() {
+      const now = Date.now()
+      const due = store.threads().filter((t) => t.snoozedUntil !== undefined && t.snoozedUntil <= now)
+      for (const thread of due) yield* putThread(wake(thread, now))
+      if (due.length > 0) yield* store.save
+      if (JSON.stringify(projectInfos().map((p) => p.missing)) !== announced) publishProjects()
+    })
+    // Right away (a snooze may have run out while the app was closed), then every few seconds.
+    yield* Effect.forkScoped(Effect.forever(Effect.andThen(tick, Effect.sleep("15 seconds"))))
+
     return {
       // Subscribe before reading the snapshot so nothing falls between the two.
       events: Stream.unwrap(
@@ -403,7 +445,7 @@ export const ChatLive = Layer.effect(
               threads: store.threads(),
               settings: store.settings(),
               providers: providerInfos(),
-              projects: store.projects(),
+              projects: projectInfos(),
               approvals: Object.fromEntries(store.threads().map((t) => [t.id, approvalsFor(t.id)]))
             })
           ).pipe(Stream.concat(Stream.fromSubscription(subscription))))
@@ -413,25 +455,28 @@ export const ChatLive = Layer.effect(
         lock.withPermit(
           Effect.gen(function*() {
             yield* requireModel(provider, model)
-            const project = store.projects().find((p) => p.id === projectId)
-            if (!project) return yield* new ChatError({ status: 404, message: "Projekt neexistuje" })
+            const project = projectId ? yield* requireProject(projectId) : undefined
+            // A thread nobody wrote to yet is only a draft, so the next "new thread" reuses it.
+            const draft = store.threads().filter(isDraft).toSorted((a, b) => b.createdAt - a.createdAt)[0]
             const now = Date.now()
             const settings = store.settings()
             const thread: Thread = {
-              id: randomUUID(),
+              id: draft?.id ?? randomUUID(),
               title: "Nový thread",
-              status: "open",
               provider,
               model,
               ...(settings.defaultEffort && supportsEffort(provider, model, settings.defaultEffort)
                 ? { effort: settings.defaultEffort }
                 : {}),
-              cwd: project.path,
-              mode: settings.defaultMode,
-              createdAt: now,
+              ...(project ? { projectId: project.id } : {}),
+              cwd: project?.path ?? threadsDir,
+              mode: draft?.mode ?? settings.defaultMode,
+              createdAt: draft?.createdAt ?? now,
               updatedAt: now,
+              returnedAt: now,
               messages: []
             }
+            if (!project) ensureDir(threadsDir)
             yield* putThread(thread)
             yield* store.save
             return thread
@@ -458,20 +503,44 @@ export const ChatLive = Layer.effect(
             if (settingsChanged && (yield* FiberMap.has(running, id))) {
               return yield* new ChatError({ status: 409, message: "Během odpovědi to nelze měnit" })
             }
-            if (patch.status === "closed") yield* stop(id)
+            const title = patch.title?.trim()
+            if (patch.title !== undefined && !title) {
+              return yield* new ChatError({ status: 400, message: "Název nesmí být prázdný" })
+            }
             if (mode !== before.mode) remembered.delete(id)
             const thread = yield* requireThread(id)
-            // A reopened thread has to appear under its folder again.
-            if (patch.status === "open" && thread.status === "closed") yield* addProject(thread.cwd)
-            const { effort: _effort, ...rest } = thread
+            const now = Date.now()
+
+            // The project is chosen in the draft; once a message is sent it stays.
+            let where: Pick<Thread, "cwd"> & { projectId?: string } = {
+              cwd: thread.cwd,
+              ...(thread.projectId ? { projectId: thread.projectId } : {})
+            }
+            if (patch.projectId !== undefined) {
+              if (!isDraft(thread)) {
+                return yield* new ChatError({ status: 409, message: "Projekt threadu se po první zprávě nemění" })
+              }
+              if (patch.projectId === "") {
+                ensureDir(threadsDir)
+                where = { cwd: threadsDir }
+              } else {
+                const project = yield* requireProject(patch.projectId)
+                where = { cwd: project.path, projectId: project.id }
+              }
+            }
+
+            const others = store.threads().filter((t) => t.id !== id && t.pinnedAt !== undefined)
+            const organized = organize(thread, patch, now, others)
+            const { effort: _effort, projectId: _project, ...rest } = organized
             yield* putThread({
               ...rest,
+              ...where,
               ...(effort ? { effort } : {}),
               provider,
               model,
               mode,
-              status: patch.status ?? thread.status,
-              updatedAt: Date.now()
+              ...(title ? { title: title.slice(0, 200) } : {}),
+              ...(settingsChanged ? { updatedAt: now } : {})
             })
             yield* store.save
           })
@@ -488,63 +557,74 @@ export const ChatLive = Layer.effect(
 
       send: (id, text, attachments, issues) => lock.withPermit(send(id, text, attachments, issues)),
 
-      history: () =>
-        Effect.map(claudeSessions, (sessions) =>
-          sessions.filter((h) => !store.isHidden(h.sessionId) && !linked(h.sessionId))),
-
-      openHistory: (sessionId) =>
-        lock.withPermit(
-          Effect.gen(function*() {
-            const existing = linked(sessionId)
-            if (existing) return existing
-            const found = (yield* claudeSessions).find((h) => h.sessionId === sessionId)
-            if (!found) return yield* new ChatError({ status: 404, message: "Konverzace neexistuje" })
-            const messages = yield* Effect.tryPromise({
-              try: () => readTranscript(found),
-              catch: (error) => new ChatError({ status: 409, message: `Konverzaci nejde načíst: ${String(error)}` })
-            })
-            const thread: Thread = {
-              id: randomUUID(),
-              title: found.title,
-              status: "closed",
-              provider: "claude",
-              model: "default",
-              cwd: found.cwd,
-              mode: store.settings().defaultMode === "full" ? "ask" : store.settings().defaultMode,
-              createdAt: found.createdAt,
-              updatedAt: found.updatedAt,
-              messages,
-              // Reopening continues the very same Claude session.
-              session: { provider: "claude", id: sessionId, cwd: found.cwd }
-            }
-            yield* putThread(thread)
-            yield* store.save
-            return thread
-          })
-        ),
-
       createProject: (path) =>
         lock.withPermit(
           Effect.gen(function*() {
-            const project = yield* addProject(yield* directory(path))
+            const folder = yield* directory(path)
+            if (store.projects().some((p) => p.path === folder)) {
+              return yield* new ChatError({ status: 409, message: "Tenhle adresář už je projekt" })
+            }
+            const project: Project = { id: randomUUID(), name: folderLabel(folder), path: folder, createdAt: Date.now() }
+            store.putProjects([...store.projects(), project])
+            publishProjects()
             yield* store.save
             return project
+          })
+        ),
+
+      updateProject: (id, patch) =>
+        lock.withPermit(
+          Effect.gen(function*() {
+            const project = yield* requireProject(id)
+            const now = Date.now()
+            const name = patch.name?.trim()
+            if (patch.name !== undefined && !name) {
+              return yield* new ChatError({ status: 400, message: "Název nesmí být prázdný" })
+            }
+            let path = project.path
+            if (patch.path !== undefined) {
+              if (existsSync(project.path)) {
+                return yield* new ChatError({ status: 409, message: "Adresář projektu se po založení nemění" })
+              }
+              path = yield* directory(patch.path)
+              if (store.projects().some((p) => p.id !== id && p.path === path)) {
+                return yield* new ChatError({ status: 409, message: "Tenhle adresář už je projekt" })
+              }
+            }
+            const { pinnedAt: _pinned, archivedAt: _archived, ...rest } = project
+            const pinnedAt = patch.pinned === undefined ? project.pinnedAt : patch.pinned ? (project.pinnedAt ?? now) : undefined
+            const archivedAt = patch.archived === undefined
+              ? project.archivedAt
+              : patch.archived
+              ? (project.archivedAt ?? now)
+              : undefined
+            const next: Project = {
+              ...rest,
+              name: name ?? project.name,
+              path,
+              ...(pinnedAt === undefined ? {} : { pinnedAt }),
+              ...(archivedAt === undefined ? {} : { archivedAt })
+            }
+            store.putProjects(store.projects().map((p) => p.id === id ? next : p))
+            // The new folder holds all the project's threads from now on.
+            if (path !== project.path) {
+              for (const thread of store.threads().filter((t) => t.projectId === id)) {
+                yield* putThread({ ...thread, cwd: path })
+              }
+            }
+            publishProjects()
+            yield* store.save
           })
         ),
 
       removeProject: (id) =>
         lock.withPermit(
           Effect.gen(function*() {
-            const project = store.projects().find((p) => p.id === id)
-            if (!project) return yield* new ChatError({ status: 404, message: "Projekt neexistuje" })
-            // Nothing is deleted: its threads are settled and stay in History.
-            for (const thread of store.threads().filter((t) => t.cwd === project.path && t.status === "open")) {
-              yield* stop(thread.id)
-              const current = yield* requireThread(thread.id)
-              yield* putThread({ ...current, status: "closed", updatedAt: Date.now() })
-            }
+            yield* requireProject(id)
+            // The record and its threads go; the files on disk stay.
+            for (const thread of store.threads().filter((t) => t.projectId === id)) yield* removeThread(thread.id)
             store.putProjects(store.projects().filter((p) => p.id !== id))
-            yield* publish({ type: "projects", projects: store.projects() })
+            publishProjects()
             yield* store.save
           })
         ),
