@@ -15,10 +15,17 @@ const LIMIT = 20_000
 export const truncate = (text: string): string =>
   text.length > LIMIT ? `${text.slice(0, LIMIT)}\n… (zkráceno, ${text.length} znaků)` : text
 
-/** Splits "/name rest" into its parts; undefined for ordinary messages. */
+/** Finds a slash command at the start or after whitespace; surrounding text becomes its arguments. */
 export const slashCommand = (prompt: string): { name: string; args: string } | undefined => {
-  const match = /^\/([\w:.-]+)(?:\s+([\s\S]*))?$/.exec(prompt.trim())
-  return match?.[1] ? { name: match[1], args: match[2] ?? "" } : undefined
+  const text = prompt.trim()
+  const match = /(?:^|\s)\/([\w:.-]+)(?=\s|$)/.exec(text)
+  if (!match?.[1]) return undefined
+
+  const name = match[1]
+  const slashAt = match.index + match[0].indexOf("/")
+  const before = text.slice(0, slashAt).trim()
+  const after = text.slice(slashAt + name.length + 1).trim()
+  return { name, args: [before, after].filter(Boolean).join(" ") }
 }
 
 /** Tells the agent where the attached files are, so it can open them with its tools. */
