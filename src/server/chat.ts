@@ -385,9 +385,8 @@ export const ChatLive = Layer.effect(
         const session = thread.session
         const resume = session?.provider === thread.provider && session.cwd === thread.cwd ? session.id : undefined
         const asked = withIssues(text, issues)
-        const prompt = resume
-          ? asked
-          : buildPrompt(thread.messages, asked, (a) => files.find(id, a.id)?.path ?? a.name)
+        // Even a resumed CLI session must receive inline slash commands in CLI syntax.
+        const prompt = buildPrompt(resume ? [] : thread.messages, asked, (a) => files.find(id, a.id)?.path ?? a.name)
         const now = Date.now()
         const question: Message = {
           id: randomUUID(),
