@@ -1,6 +1,7 @@
-import { useRef, useState, type RefObject } from "react"
+import { useRef, useState, type ReactNode, type RefObject } from "react"
 import type { Attachment, IssueRef, ProviderId, Settings } from "../shared/schema.ts"
 import { AttachmentList } from "./AttachmentList.tsx"
+import { Icon } from "./Icon.tsx"
 import { SuggestMenu, type Suggestion } from "./SuggestMenu.tsx"
 import { issueTrigger, matchCommands, matchIssues, splitMentions } from "./triggers.ts"
 import { useCommands } from "./useCommands.ts"
@@ -17,6 +18,13 @@ interface Props {
   readonly running: boolean
   readonly hasQueued: boolean
   readonly sendKey: Settings["sendKey"]
+  /** Model, effort and permission chips, shown in the footer. */
+  readonly chips: ReactNode
+  readonly placeholder: string
+  /** Why writing is not possible right now; the box is then locked. */
+  readonly locked: string | undefined
+  /** "#" offers issues of the folder's GitHub repository; a thread without a project has none. */
+  readonly issuesEnabled: boolean
   readonly inputRef: RefObject<HTMLTextAreaElement | null>
   readonly onChange: (value: string) => void
   readonly onPickIssue: (issue: IssueRef) => void
@@ -38,6 +46,10 @@ export function Composer({
   running,
   hasQueued,
   sendKey,
+  chips,
+  placeholder,
+  locked,
+  issuesEnabled,
   inputRef,
   onChange,
   onPickIssue,
@@ -61,7 +73,7 @@ export function Composer({
   const typed = /^\/([\w:.-]*)$/.exec(value)?.[1]
   const commandOpen = typed !== undefined && value !== dismissed
   const hash = issueTrigger(value, caret)
-  const issueOpen = !commandOpen && hash !== undefined && hash.start !== plainHash
+  const issueOpen = issuesEnabled && !commandOpen && hash !== undefined && hash.start !== plainHash
   const menuOpen = commandOpen || issueOpen
 
   const commands = useCommands(provider, cwd, commandOpen, onError)
@@ -91,8 +103,8 @@ export function Composer({
     : issueList.reason ?? (items.length === 0 ? "Žádné takové issue." : undefined)
   const index = Math.min(selected, Math.max(0, items.length - 1))
 
-  const canSend = (value.trim() !== "" || attachments.length > 0) && uploading === 0 && !(running && hasQueued)
-  const hint = sendKey === "enter" ? "Enter odešle, Shift+Enter nový řádek" : "Ctrl/⌘+Enter odešle"
+  const canSend = (value.trim() !== "" || attachments.length > 0) && uploading === 0 && !(running && hasQueued) && !locked
+  const hint = sendKey === "enter" ? "Enter odešle · Shift+Enter nový řádek" : "Ctrl/⌘+Enter odešle"
 
   const pick = (key: string) => {
     setSelected(0)
@@ -115,7 +127,7 @@ export function Composer({
 
   return (
     <form
-      className={`composer column${dragging ? " dragging" : ""}`}
+      className={`composer${dragging ? " dragging" : ""}${locked ? " locked" : ""}`}
       onSubmit={(event) => {
         event.preventDefault()
         if (canSend) onSend()
@@ -144,7 +156,7 @@ export function Composer({
         />
       )}
       <AttachmentList threadId={threadId} attachments={attachments} onRemove={onRemoveFile} />
-      {uploading > 0 && <p className="empty">Nahrávám…</p>}
+      {uploading > 0 && <p className="empty" style={{ margin: "0 0 4px" }}>Nahrávám…</p>}
       <div className="editor">
         {/* A textarea cannot style parts of its text, so this copy behind it paints the highlights. */}
         <div ref={mirror} className="editor-mirror" aria-hidden="true">
@@ -163,8 +175,9 @@ export function Composer({
           ref={inputRef}
           aria-label="Zpráva"
           aria-controls={menuOpen ? "suggest-menu" : undefined}
-          placeholder="Napiš prompt, / pro příkazy, # pro issues…"
-          rows={3}
+          placeholder={locked ?? placeholder}
+          disabled={locked !== undefined}
+          rows={2}
           value={value}
           onChange={(event) => {
             setSelected(0)
@@ -217,9 +230,9 @@ export function Composer({
           }}
         />
       </div>
-      <div className="composer-bar">
-        <button type="button" aria-label="Přiložit soubor" onClick={() => picker.current?.click()}>
-          📎
+      <div className="cf">
+        <button type="button" className="icon-btn" aria-label="Přiložit soubor" title="Přiložit soubor" disabled={locked !== undefined} onClick={() => picker.current?.click()}>
+          <Icon name="clip" />
         </button>
         <input
           ref={picker}
@@ -231,17 +244,16 @@ export function Composer({
             event.target.value = ""
           }}
         />
-        <span>
-          {hint}
-          {running && " · Esc přeruší"}
-        </span>
+        {chips}
+        <span className="grow" />
+        <span className="note">{running ? "Esc přeruší · " : ""}{hint}</span>
         {running && (
-          <button type="button" className="danger" onClick={onStop}>
-            ■ Přerušit
+          <button type="button" className="send stop" aria-label="Přerušit" title="Přerušit (Esc)" onClick={onStop}>
+            <Icon name="stop" size="s" />
           </button>
         )}
-        <button type="submit" className="primary" disabled={!canSend}>
-          {running ? "Zařadit" : "Odeslat"}
+        <button type="submit" className="send" aria-label={running ? "Zařadit" : "Odeslat"} title={running ? "Zařadit do fronty" : "Odeslat"} disabled={!canSend}>
+          <Icon name="up" />
         </button>
       </div>
     </form>

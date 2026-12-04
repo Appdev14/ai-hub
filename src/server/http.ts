@@ -7,6 +7,7 @@ import {
   ProviderId,
   SendMessageBody,
   Settings,
+  UpdateProjectBody,
   UpdateThreadBody,
   UploadBody
 } from "../shared/schema.ts"
@@ -111,15 +112,6 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
   HttpRouter.add("GET", "/api/ping", HttpServerResponse.text("ok")),
   HttpRouter.add("GET", "/api/commands", listCommands),
   HttpRouter.add("GET", "/api/folders", folders),
-  HttpRouter.add("GET", "/api/history", respond(Effect.flatMap(Chat, (chat) => chat.history()))),
-  HttpRouter.add(
-    "POST",
-    "/api/history/:id",
-    respond(Effect.gen(function*() {
-      const chat = yield* Chat
-      return yield* chat.openHistory(yield* threadId)
-    }))
-  ),
   HttpRouter.add("GET", "/api/issues", listIssues),
   HttpRouter.add("GET", "/api/threads/:id/attachments/:attachmentId/preview", preview),
   HttpRouter.add(
@@ -128,6 +120,14 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
     respond(Effect.gen(function*() {
       const chat = yield* Chat
       return yield* chat.createProject((yield* body(CreateProjectBody)).path)
+    }))
+  ),
+  HttpRouter.add(
+    "PATCH",
+    "/api/projects/:id",
+    respond(Effect.gen(function*() {
+      const chat = yield* Chat
+      yield* chat.updateProject(yield* threadId, yield* body(UpdateProjectBody))
     }))
   ),
   HttpRouter.add(
@@ -164,7 +164,7 @@ export const apiRoutes = (token: string) => Layer.mergeAll(
     respond(Effect.gen(function*() {
       const chat = yield* Chat
       const { model, projectId, provider } = yield* body(CreateThreadBody)
-      return yield* chat.createThread(projectId, provider, model)
+      return yield* chat.createThread(projectId || undefined, provider, model)
     }))
   ),
   HttpRouter.add(

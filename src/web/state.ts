@@ -1,12 +1,13 @@
 import { useEffect, useReducer } from "react"
-import type { Activity, Approval, Project, ProviderInfo, ServerEvent, Settings, Thread } from "../shared/schema.ts"
+import type { Activity, Approval, ProjectInfo, ProviderInfo, ServerEvent, Settings, Thread } from "../shared/schema.ts"
+import { isRunning } from "../shared/threads.ts"
 
 export interface State {
   readonly loaded: boolean
   readonly connected: boolean
   readonly unauthorized: boolean
   readonly approvals: Readonly<Record<string, ReadonlyArray<Approval>>>
-  readonly projects: ReadonlyArray<Project>
+  readonly projects: ReadonlyArray<ProjectInfo>
   readonly threads: Readonly<Record<string, Thread>>
   readonly settings: Settings | undefined
   readonly providers: ReadonlyArray<ProviderInfo>
@@ -117,4 +118,4 @@ export const useServerState = (): State => {
   return state
 }
 
-export const isRunning = (thread: Thread): boolean => thread.messages.at(-1)?.status === "streaming"
+export { isRunning }

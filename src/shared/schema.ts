@@ -75,9 +75,21 @@ export interface FolderListing {
   readonly isRepo: boolean
 }
 
-/** A local folder that groups threads. Threads belong to it through their `cwd`. */
-export const Project = Schema.Struct({ id: Schema.String, path: Schema.String, createdAt: Schema.Number })
+/** A named link to a folder on disk where agents work. Threads point to it through `projectId`. */
+export const Project = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  path: Schema.String,
+  createdAt: Schema.Number,
+  pinnedAt: Schema.optionalKey(Schema.Number),
+  archivedAt: Schema.optionalKey(Schema.Number)
+})
 export type Project = typeof Project.Type
+
+/** A project as the client sees it; `missing` means the folder is gone from disk. */
+export interface ProjectInfo extends Project {
+  readonly missing: boolean
+}
 
 export const Message = Schema.Struct({
   id: Schema.String,
@@ -107,18 +119,35 @@ export const SessionRef = Schema.Struct({
 })
 export type SessionRef = typeof SessionRef.Type
 
+/**
+ * Where a thread sits is not stored. It follows from the timestamps below
+ * (see `sectionOf` in threads.ts), so every transition is just a timestamp change.
+ */
 export const Thread = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
-  status: Schema.Literals(["open", "closed"]),
   provider: ProviderId,
   model: Schema.String,
   /** Reasoning effort; absent means the CLI's own default. */
   effort: Schema.optionalKey(Schema.String),
+  /** Absent: a thread without a project, which works in a folder of its own. */
+  projectId: Schema.optionalKey(Schema.String),
   cwd: Schema.String,
   mode: PermissionMode,
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
+  /** When the thread last came back to the user; orders Active. */
+  returnedAt: Schema.optionalKey(Schema.Number),
+  pinnedAt: Schema.optionalKey(Schema.Number),
+  /** Manual position among pinned threads, ascending. */
+  pinnedOrder: Schema.optionalKey(Schema.Number),
+  settledAt: Schema.optionalKey(Schema.Number),
+  snoozedUntil: Schema.optionalKey(Schema.Number),
+  snoozedAt: Schema.optionalKey(Schema.Number),
+  /** Set when a snooze ended by itself or because the agent needed the user. */
+  lastSnoozeWakeAt: Schema.optionalKey(Schema.Number),
+  /** When the user last opened the thread; decides what counts as unseen. */
+  lastVisitedAt: Schema.optionalKey(Schema.Number),
   messages: Schema.Array(Message),
   session: Schema.optionalKey(SessionRef)
 })
@@ -136,31 +165,14 @@ export const Settings = Schema.Struct({
 })
 export type Settings = typeof Settings.Type
 
-/** What is on disk. Fields added after the first version are optional here. */
-/** A Claude Code conversation stored on this machine. */
-export interface HistorySession {
-  readonly sessionId: string
-  readonly title: string
-  readonly cwd: string
-  readonly createdAt: number
-  readonly updatedAt: number
-}
+/** Bump when the file changes shape in a way old data cannot be read. Older files are set aside. */
+export const DATA_VERSION = 2
 
 export const AppData = Schema.Struct({
-  threads: Schema.Array(
-    Schema.Struct({
-      ...Thread.fields,
-      cwd: Schema.optionalKey(Schema.String),
-      mode: Schema.optionalKey(PermissionMode)
-    })
-  ),
-  settings: Schema.Struct({
-    ...Settings.fields,
-    defaultMode: Schema.optionalKey(PermissionMode)
-  }),
-  projects: Schema.optionalKey(Schema.Array(Project)),
-  /** Claude sessions already shown as a thread, or deleted from this app. */
-  hidden: Schema.optionalKey(Schema.Array(Schema.String))
+  version: Schema.Literal(DATA_VERSION),
+  threads: Schema.Array(Thread),
+  settings: Settings,
+  projects: Schema.Array(Project)
 })
 export type AppData = typeof AppData.Type
 
@@ -206,7 +218,7 @@ export type ServerEvent =
       readonly threads: ReadonlyArray<Thread>
       readonly settings: Settings
       readonly providers: ReadonlyArray<ProviderInfo>
-      readonly projects: ReadonlyArray<Project>
+      readonly projects: ReadonlyArray<ProjectInfo>
       readonly approvals: Readonly<Record<string, ReadonlyArray<Approval>>>
     }
   | { readonly type: "approvals"; readonly threadId: string; readonly approvals: ReadonlyArray<Approval> }
@@ -230,15 +242,25 @@ export type ServerEvent =
   | { readonly type: "activity"; readonly threadId: string; readonly activity: Activity }
   | { readonly type: "deleted"; readonly threadId: string }
   | { readonly type: "settings"; readonly settings: Settings }
-  | { readonly type: "projects"; readonly projects: ReadonlyArray<Project> }
+  | { readonly type: "projects"; readonly projects: ReadonlyArray<ProjectInfo> }
 
 export const CreateThreadBody = Schema.Struct({
-  projectId: Schema.String,
+  /** Absent: no project. */
+  projectId: Schema.optionalKey(Schema.String),
   provider: ProviderId,
   model: Schema.String
 })
 
 export const CreateProjectBody = Schema.Struct({ path: Schema.String })
+
+export const UpdateProjectBody = Schema.Struct({
+  name: Schema.optionalKey(Schema.String),
+  pinned: Schema.optionalKey(Schema.Boolean),
+  archived: Schema.optionalKey(Schema.Boolean),
+  /** Only accepted while the current folder is missing. */
+  path: Schema.optionalKey(Schema.String)
+})
+export type UpdateProjectBody = typeof UpdateProjectBody.Type
 
 export const DecisionBody = Schema.Struct({
   behavior: Schema.Literals(["allow", "allow-always", "deny"]),
@@ -247,12 +269,32 @@ export const DecisionBody = Schema.Struct({
 export type Decision = typeof DecisionBody.Type
 
 export const UpdateThreadBody = Schema.Struct({
+  title: Schema.optionalKey(Schema.String),
   provider: Schema.optionalKey(ProviderId),
   model: Schema.optionalKey(Schema.String),
   /** Empty string goes back to the CLI default. */
   effort: Schema.optionalKey(Schema.String),
   mode: Schema.optionalKey(PermissionMode),
-  status: Schema.optionalKey(Schema.Literals(["open", "closed"]))
+  /** Only while the thread has no messages. Empty string means no project. */
+  projectId: Schema.optionalKey(Schema.String),
+  pinned: Schema.optionalKey(Schema.Boolean),
+  /** With `pinned: true`: the pinned thread to land in front of; null puts it last. */
+  before: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  settled: Schema.optionalKey(Schema.Boolean),
+  /** A time to wake at; null wakes the thread now. */
+  snoozeUntil: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  /** The user opened the thread. */
+  visited: Schema.optionalKey(Schema.Boolean),
+  /** Puts the organizing timestamps back exactly as they were (Undo); null removes one. */
+  restore: Schema.optionalKey(Schema.Struct({
+    returnedAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    pinnedAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    pinnedOrder: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    settledAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    snoozedUntil: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    snoozedAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    lastSnoozeWakeAt: Schema.optionalKey(Schema.NullOr(Schema.Number))
+  }))
 })
 export type UpdateThreadBody = typeof UpdateThreadBody.Type
 

@@ -1,7 +1,5 @@
-import { homedir } from "node:os"
-import { Context, Effect, FileSystem, Layer, Path, Schema, Semaphore } from "effect"
-import { randomUUID } from "node:crypto"
-import { AppData, type Project, type Settings, type Thread } from "../shared/schema.ts"
+import { Context, Effect, FileSystem, Layer, Option, Path, Schema, Semaphore } from "effect"
+import { AppData, DATA_VERSION, type Project, Settings, type Thread } from "../shared/schema.ts"
 
 export const defaultSettings: Settings = {
   defaultProvider: "claude",
@@ -15,26 +13,21 @@ export const defaultSettings: Settings = {
 /** The chat-only first version stored this as its whole system prompt. */
 const OLD_SYSTEM_PROMPT = "You are a helpful assistant in a chat application. Answer in the user's language."
 
-export const migrate = (
-  data: AppData
-): { threads: ReadonlyArray<Thread>; settings: Settings; projects: ReadonlyArray<Project> } => {
-  const settings: Settings = { ...defaultSettings, ...data.settings }
-  const threads: ReadonlyArray<Thread> = data.threads.map((t) => ({
-    ...t,
-    cwd: t.cwd ?? homedir(),
-    mode: t.mode ?? "ask"
-  }))
-  const projects = [...(data.projects ?? [])]
-  // Every open thread must be reachable under its folder. Closed ones live in History.
-  for (const thread of threads.filter((t) => t.status === "open")) {
-    if (!projects.some((p) => p.path === thread.cwd)) {
-      projects.push({ id: randomUUID(), path: thread.cwd, createdAt: thread.createdAt })
-    }
-  }
-  return {
-    threads,
-    projects,
-    settings: settings.systemPrompt === OLD_SYSTEM_PROMPT ? { ...settings, systemPrompt: "" } : settings
+/**
+ * Settings out of a file in an older shape. Threads and folders of that shape are
+ * not carried over (the project model changed), but the user's preferences are.
+ */
+export const salvageSettings = (raw: string): Settings => {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const old = typeof parsed === "object" && parsed !== null && "settings" in parsed ? parsed.settings : undefined
+    if (typeof old !== "object" || old === null) return defaultSettings
+    const merged = { ...defaultSettings, ...old }
+    const settings = Option.getOrUndefined(Schema.decodeUnknownOption(Settings)(merged))
+    if (!settings) return defaultSettings
+    return settings.systemPrompt === OLD_SYSTEM_PROMPT ? { ...settings, systemPrompt: "" } : settings
+  } catch {
+    return defaultSettings
   }
 }
 
@@ -71,8 +64,6 @@ export class Store extends Context.Service<Store, {
   readonly settings: () => Settings
   readonly projects: () => ReadonlyArray<Project>
   readonly putProjects: (projects: ReadonlyArray<Project>) => void
-  readonly isHidden: (sessionId: string) => boolean
-  readonly hide: (sessionId: string) => void
   readonly putSettings: (settings: Settings) => void
   readonly save: Effect.Effect<void>
 }>()("ai-hub/Store") {}
@@ -86,32 +77,33 @@ export const StoreLive = (dataDir: string) =>
       const file = path.join(dataDir, "data.json")
       yield* fs.makeDirectory(dataDir, { recursive: true, mode: 0o700 })
 
-      let initial: AppData = { threads: [], settings: defaultSettings }
+      let initial: AppData = { version: DATA_VERSION, threads: [], projects: [], settings: defaultSettings }
       if (yield* fs.exists(file)) {
         const content = yield* fs.readFileString(file)
         initial = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(AppData))(content).pipe(
-          // Keep the unreadable file around instead of overwriting the user's history.
+          // Keep the file we cannot read around instead of overwriting the user's data.
           Effect.catch((error) =>
             Effect.gen(function*() {
               const backup = `${file}.${Date.now()}.bak`
               yield* fs.rename(file, backup)
-              yield* Effect.logWarning(`Nečitelná data, odložena do ${backup}: ${error.message}`)
-              return initial
+              yield* Effect.logWarning(`Data v jiném tvaru, odložena do ${backup}: ${error.message}`)
+              return { ...initial, settings: salvageSettings(content) }
             })
           )
         )
       }
 
-      const loaded = migrate(initial)
-      const threads = new Map(loaded.threads.map((t) => [t.id, recover(t)]))
-      let settings = loaded.settings
-      let projects = loaded.projects
-      const hidden = new Set(initial.hidden ?? [])
+      // A thread nobody wrote to is a leftover draft.
+      const threads = new Map(
+        initial.threads.filter((t) => t.messages.length > 0).map((t) => [t.id, recover(t)])
+      )
+      let settings = initial.settings
+      let projects: ReadonlyArray<Project> = initial.projects
       const lock = Semaphore.makeUnsafe(1)
 
       const save = lock.withPermit(
         Effect.suspend(() => {
-          const data: AppData = { threads: [...threads.values()], settings, projects, hidden: [...hidden] }
+          const data: AppData = { version: DATA_VERSION, threads: [...threads.values()], settings, projects }
           const temp = `${file}.tmp`
           return fs.writeFileString(temp, JSON.stringify(data), { mode: 0o600 }).pipe(
             Effect.andThen(fs.rename(temp, file))
@@ -129,8 +121,6 @@ export const StoreLive = (dataDir: string) =>
         deleteThread: (id) => void threads.delete(id),
         settings: () => settings,
         projects: () => projects,
-        isHidden: (sessionId) => hidden.has(sessionId),
-        hide: (sessionId) => void hidden.add(sessionId),
         putProjects: (next) => {
           projects = next
         },

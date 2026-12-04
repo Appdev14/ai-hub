@@ -1,94 +1,123 @@
 import { useState } from "react"
 import type { Approval, Decision } from "../shared/schema.ts"
+import { Icon } from "./Icon.tsx"
 
-function Questions({ approval, onDecide }: { readonly approval: Approval; readonly onDecide: (d: Decision) => void }) {
+interface InlineProps {
+  readonly approvals: ReadonlyArray<Approval>
+  readonly onDecide: (approvalId: string, decision: Decision) => void
+}
+
+/** A request for permission, inline at the end of the timeline. */
+export function InlineApprovals({ approvals, onDecide }: InlineProps) {
+  return approvals.filter((a) => !a.questions).map((approval) => (
+    <section key={approval.id} className="appr" aria-label={approval.title}>
+      <div className="cmd">
+        <Icon name="term" size="s" />
+        {approval.title}
+      </div>
+      {approval.detail && <pre>{approval.detail}</pre>}
+      <div className="act">
+        <span className="waiting">
+          <Icon name="shield" size="s" />
+          Čeká na schválení
+        </span>
+        <span aria-hidden="true">·</span>
+        <button type="button" className="btn" onClick={() => onDecide(approval.id, { behavior: "deny" })}>
+          Zamítnout
+        </button>
+        <button type="button" className="btn pri" onClick={() => onDecide(approval.id, { behavior: "allow" })}>
+          Povolit
+        </button>
+        {approval.canRemember && (
+          <button type="button" className="lnk" onClick={() => onDecide(approval.id, { behavior: "allow-always" })}>
+            Povolit pro tento chat
+          </button>
+        )}
+      </div>
+    </section>
+  ))
+}
+
+interface QuestionProps {
+  readonly approval: Approval
+  /** What the user typed in the composer; with a single question it is the own answer. */
+  readonly draft: string
+  readonly onDecide: (decision: Decision) => void
+}
+
+/** The agent's questions, above the composer. */
+export function QuestionBanner({ approval, draft, onDecide }: QuestionProps) {
+  const questions = approval.questions ?? []
   const [picked, setPicked] = useState<Record<string, ReadonlyArray<string>>>({})
   const [own, setOwn] = useState<Record<string, string>>({})
+  const single = questions.length === 1
   const answers = Object.fromEntries(
-    (approval.questions ?? []).map((q) => [q.id, own[q.id]?.trim() || (picked[q.id] ?? []).join(", ")])
+    questions.map((q) => {
+      const typed = single ? draft.trim() : (own[q.id]?.trim() ?? "")
+      return [q.id, typed || (picked[q.id] ?? []).join(", ")]
+    })
   )
   const complete = Object.values(answers).every((a) => a !== "")
   return (
     <form
+      className="banner indigo"
+      aria-label="Otázka agenta"
       onSubmit={(event) => {
         event.preventDefault()
         if (complete) onDecide({ behavior: "allow", answers })
       }}
     >
-      {approval.questions?.map((q) => (
-        <fieldset key={q.id}>
-          <legend>{q.question}</legend>
-          {q.options.map((option) => (
-            <label key={option.label}>
-              <input
-                type={q.multiSelect ? "checkbox" : "radio"}
-                name={`${approval.id}:${q.id}`}
-                checked={picked[q.id]?.includes(option.label) ?? false}
-                onChange={(event) => {
+      {questions.map((q, index) => (
+        <fieldset key={q.id} style={{ border: 0, padding: 0, margin: "0 0 4px" }}>
+          <legend className="q" style={{ padding: 0, width: "100%" }}>
+            {q.question}
+            {questions.length > 1 && <span className="qn">{index + 1} z {questions.length}</span>}
+          </legend>
+          {q.options.map((option) => {
+            const on = picked[q.id]?.includes(option.label) ?? false
+            return (
+              <button
+                key={option.label}
+                type="button"
+                className={`opt${q.multiSelect ? " multi" : ""}`}
+                aria-pressed={on}
+                onClick={() => {
                   const before = q.multiSelect ? (picked[q.id] ?? []) : []
-                  const next = event.target.checked
-                    ? [...before, option.label]
-                    : before.filter((l) => l !== option.label)
-                  setPicked({ ...picked, [q.id]: next })
+                  setPicked({
+                    ...picked,
+                    [q.id]: on ? before.filter((l) => l !== option.label) : [...before, option.label]
+                  })
                 }}
-              />
-              <span>
-                {option.label} <small>{option.description}</small>
-              </span>
-            </label>
-          ))}
-          <input
-            aria-label={`Vlastní odpověď: ${q.question}`}
-            placeholder="Vlastní odpověď…"
-            value={own[q.id] ?? ""}
-            onChange={(event) => setOwn({ ...own, [q.id]: event.target.value })}
-          />
+              >
+                <span className="rd" />
+                <span>
+                  <div className="ot">{option.label}</div>
+                  <div className="od">{option.description}</div>
+                </span>
+              </button>
+            )
+          })}
+          {!single && (
+            <input
+              className="tx"
+              style={{ marginTop: 4 }}
+              aria-label={`Vlastní odpověď: ${q.question}`}
+              placeholder="Vlastní odpověď…"
+              value={own[q.id] ?? ""}
+              onChange={(event) => setOwn({ ...own, [q.id]: event.target.value })}
+            />
+          )}
         </fieldset>
       ))}
-      <div className="approval-bar">
-        <button type="button" onClick={() => onDecide({ behavior: "deny" })}>
-          Neodpovídat
-        </button>
-        <button type="submit" className="primary" disabled={!complete}>
+      <div className="qbar">
+        <button type="submit" className="btn pri" disabled={!complete}>
           Odeslat odpověď
         </button>
+        <button type="button" className="lnk" onClick={() => onDecide({ behavior: "deny" })}>
+          Neodpovídat
+        </button>
+        {single && <span className="hint">Nebo napiš vlastní odpověď níže</span>}
       </div>
     </form>
-  )
-}
-
-interface Props {
-  readonly approvals: ReadonlyArray<Approval>
-  readonly onDecide: (approvalId: string, decision: Decision) => void
-}
-
-export function Approvals({ approvals, onDecide }: Props) {
-  if (approvals.length === 0) return null
-  return (
-    <div className="approvals column">
-      {approvals.map((approval) => (
-        <section key={approval.id} className="approval" aria-label={approval.title}>
-          <h2>{approval.title}</h2>
-          {approval.detail && <pre>{approval.detail}</pre>}
-          {approval.questions ? (
-            <Questions approval={approval} onDecide={(d) => onDecide(approval.id, d)} />
-          ) : (
-            <div className="approval-bar">
-              <button type="button" className="danger" onClick={() => onDecide(approval.id, { behavior: "deny" })}>
-                Odmítnout
-              </button>
-              {approval.canRemember && (
-                <button type="button" onClick={() => onDecide(approval.id, { behavior: "allow-always" })}>
-                  Povolit pro tento chat
-                </button>
-              )}
-              <button type="button" className="primary" onClick={() => onDecide(approval.id, { behavior: "allow" })}>
-                Povolit
-              </button>
-            </div>
-          )}
-        </section>
-      ))}
-    </div>
   )
 }
