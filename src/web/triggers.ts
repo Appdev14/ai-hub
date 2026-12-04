@@ -11,6 +11,16 @@ export const matchCommands = (commands: ReadonlyArray<CommandInfo>, typed: strin
   return commands.filter((c) => rank(c) < 3).toSorted((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
 }
 
+/** The slash command being typed before the caret, anywhere after whitespace. */
+export const slashTrigger = (value: string, caret: number): { start: number; query: string } | undefined => {
+  const match = /(?:^|\s)\/([\w:.-]*)$/.exec(value.slice(0, caret))
+  if (match?.[1] === undefined) return undefined
+  const next = value[caret]
+  // Do not open the menu while the caret is inside a token or a path segment.
+  if (next !== undefined && (/[\w:.-]/.test(next) || next === "/" || next === "\\")) return undefined
+  return { start: caret - match[1].length - 1, query: match[1] }
+}
+
 /** The "#query" being typed right before the caret, if any. */
 export const issueTrigger = (value: string, caret: number): { start: number; query: string } | undefined => {
   const match = /(?:^|\s)#([^\s#]*)$/.exec(value.slice(0, caret))
