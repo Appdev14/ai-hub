@@ -21,6 +21,21 @@ export const slashTrigger = (value: string, caret: number): { start: number; que
   return { start: caret - match[1].length - 1, query: match[1] }
 }
 
+/** Replaces a slash token with the selected command without dropping surrounding draft text. */
+export const replaceSlashCommand = (
+  value: string,
+  start: number,
+  caret: number,
+  name: string
+): { value: string; caret: number } => {
+  const inserted = "/" + name + " "
+  const suffix = value.slice(caret).replace(/^ /, "")
+  return {
+    value: value.slice(0, start) + inserted + suffix,
+    caret: start + inserted.length
+  }
+}
+
 /** The "#query" being typed right before the caret, if any. */
 export const issueTrigger = (value: string, caret: number): { start: number; query: string } | undefined => {
   const match = /(?:^|\s)#([^\s#]*)$/.exec(value.slice(0, caret))
