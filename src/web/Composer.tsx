@@ -79,7 +79,7 @@ export function Composer({
 
   const commands = useCommands(provider, cwd, commandOpen, onError)
   const issueList = useIssues(cwd, issueOpen)
-  const commandMatches = commandOpen ? matchCommands(commands ?? [], typed) : []
+  const commandMatches = commandOpen ? matchCommands(commands ?? [], typed ?? "") : []
   const issueMatches = issueOpen ? matchIssues(issueList?.issues ?? [], hash.query) : []
 
   const items: ReadonlyArray<Suggestion> = commandOpen
